@@ -1,0 +1,14 @@
+{
+  "name": "siros-issuer-loadtest",
+  "private": true,
+  "description": "The load-test kit for siros-issuer-core (docs/deployability.md). LOCAL TEST ONLY.",
+  "type": "module",
+  "scripts": {
+    "prepare:keys": "node gen-keys.mjs",
+    "stubs": "node stubs/pdp-stub.mjs & node stubs/status-stub.mjs & wait",
+    "driver": "node driver.mjs"
+  },
+  "dependencies": {
+    "jose": "^5.9.6"
+  }
+}

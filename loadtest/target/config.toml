@@ -1,0 +1,56 @@
+# The load-test target: a single siros-issuer-core instance against the
+# permissive stubs (docs/deployability.md, `loadtest/README.md`).
+# LOCAL TEST ONLY: plain HTTP, an in-file signing key, a fail-open PDP
+# stub, a fail-open status stub, and raised rate budgets (the budgets
+# are per-endpoint-global today — finding D4 — so a load test MUST
+# raise them or it measures the limiter, not the issuer).
+
+[issuer]
+url = "http://127.0.0.1:8080"
+# The plain posture: the load loop runs without response encryption (the
+# conformance profile's plain variant covers exactly this path). The
+# encrypted variant adds the JWE cost — a separate scenario.
+response_encryption_required = false
+allow_insecure_url = true
+
+[service]
+bind = "127.0.0.1:8080"
+
+[signing]
+jwk_path = "target/issuer.jwk"
+
+[authorization]
+# The pre-authorized grant without client auth: the cheapest full loop
+# (no DPoP binding, no WIA) — the baseline issuance scenario.
+pre_authorized_client_auth = "optional"
+
+[rate_limit]
+# D4: today every budget is one global pool (no ConnectInfo). For load
+# testing, raise them past the intended request rate or the run measures
+# the 429s. Restore the defaults (20/30/20/20) for anything realistic.
+offer_per_minute = 100000
+credential_per_minute = 100000
+token_per_minute = 100000
+challenge_per_minute = 100000
+
+[issuance]
+credential_validity_seconds = 3600
+access_token_ttl_seconds = 300
+c_nonce_ttl_seconds = 300
+
+[session]
+default_ttl_seconds = 300
+max_ttl_seconds = 3600
+retention_after_final_seconds = 600
+sweep_interval_seconds = 60
+
+[catalog]
+static_dir = "target/ts11"
+refresh_seconds = 0
+
+[pdp]
+url = "http://127.0.0.1:8081/"
+
+[status_service]
+as_url = "http://127.0.0.1:8082/as"
+ingestion_url = "http://127.0.0.1:8082/ingestion"

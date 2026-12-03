@@ -1,0 +1,43 @@
+# The two-replica probe, second replica: same as probe.toml with the
+# compose-internal bind of the second instance. LOCAL TEST ONLY.
+[issuer]
+url = "http://127.0.0.1:8090"
+response_encryption_required = false
+allow_insecure_url = true
+
+[service]
+bind = "0.0.0.0:8081"
+
+[signing]
+jwk_path = "target/issuer.jwk"
+
+[authorization]
+pre_authorized_client_auth = "optional"
+
+[rate_limit]
+offer_per_minute = 100000
+credential_per_minute = 100000
+token_per_minute = 100000
+challenge_per_minute = 100000
+
+[issuance]
+credential_validity_seconds = 3600
+access_token_ttl_seconds = 300
+c_nonce_ttl_seconds = 300
+
+[session]
+default_ttl_seconds = 300
+max_ttl_seconds = 3600
+retention_after_final_seconds = 600
+sweep_interval_seconds = 60
+
+[catalog]
+static_dir = "target/ts11"
+refresh_seconds = 0
+
+[pdp]
+url = "http://pdp:8081/"
+
+[status_service]
+as_url = "http://status:8082/as"
+ingestion_url = "http://status:8082/ingestion"

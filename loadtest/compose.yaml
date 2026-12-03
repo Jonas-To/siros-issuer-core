@@ -1,0 +1,68 @@
+# The load-test target stack (docs/deployability.md, loadtest/README.md).
+# LOCAL TEST ONLY — permissive stubs, plain HTTP, in-file keys.
+#
+# Single target + stubs:
+#   docker compose -f loadtest/compose.yaml up pdp status target
+#
+# The two-replica probe (findings D2/D10/D11, demonstrated empirically):
+#   docker compose -f loadtest/compose.yaml --profile two-replica up pdp status
+# Two issuer replicas behind an nginx round-robin on :8090, both
+# declaring the balancer URL as their issuer url (so the audience
+# checks pass). The driver then fails ~half its loops with
+# vault/nonce/dpop errors — the failure IS the finding:
+#   node driver.mjs --base http://127.0.0.1:8090 ...
+services:
+  pdp:
+    image: node:20-slim
+    working_dir: /kit
+    volumes: [.:/kit]
+    command: node stubs/pdp-stub.mjs
+    environment: { PDP_BIND: 0.0.0.0:8081 }
+
+  status:
+    image: node:20-slim
+    working_dir: /kit
+    volumes: [.:/kit]
+    command: node stubs/status-stub.mjs
+    environment:
+      STATUS_BIND: 0.0.0.0:8082
+      STATUS_LIST_URL: http://status:8082/lists/load
+
+  target:
+    # The published image is single-replica (finding D1: it is built
+    # without the mongo feature). Build locally with --features mongo to
+    # exercise the shared-store paths.
+    image: ghcr.io/sirosfoundation/siros-issuer-core:latest
+    working_dir: /kit
+    volumes: [.:/kit]
+    command: ["/usr/local/bin/siros-issuer-service", "target/config.toml"]
+    depends_on: [pdp, status]
+    ports: ["127.0.0.1:8080:8080"]
+
+  target-a:
+    image: ghcr.io/sirosfoundation/siros-issuer-core:latest
+    working_dir: /kit
+    volumes: [.:/kit]
+    command: ["/usr/local/bin/siros-issuer-service", "target/probe.toml"]
+    profiles: [two-replica]
+    depends_on: [pdp, status]
+
+  target-b:
+    image: ghcr.io/sirosfoundation/siros-issuer-core:latest
+    working_dir: /kit
+    volumes: [.:/kit]
+    command: ["/usr/local/bin/siros-issuer-service", "target/replica-b.toml"]
+    profiles: [two-replica]
+    depends_on: [pdp, status]
+
+  balancer:
+    image: nginx:alpine
+    profiles: [two-replica]
+    depends_on: [target-a, target-b]
+    ports: ["127.0.0.1:8090:8090"]
+    # Round-robin across the replicas: a session created through one
+    # lands on the other half the time — the cross-replica failures are
+    # the demonstration.
+    command: >
+      sh -c "printf 'events{}\nhttp{\nserver{listen 8090; location / {proxy_pass http://backend;}}\nupstream backend{server target-a:8080; server target-b:8081;}\n}\n' > /etc/nginx/nginx.conf &&
+             nginx -g 'daemon off;'"

@@ -1,0 +1,6 @@
+# The load-test kit's generated artifacts (never committed):
+# key material, the copied catalog, the driver's prepared pools.
+node_modules/
+target/*.jwk
+target/ts11/
+k6/artifacts.json
