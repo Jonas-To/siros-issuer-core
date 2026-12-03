@@ -11,13 +11,70 @@ use siros_verifier_core::ts11::{Catalog, CredentialType, RegistryDocument};
 
 /// Build the working catalog from registry documents. Verifier-core
 /// validation errors are mapped to the `catalog_invalid` refusal.
+///
+/// On top of the core's own validation, the issuer adds the
+/// **identifier-collision checks** (the flow-core #11 hardening): a
+/// catalog that cannot resolve unambiguously is refused at load, never
+/// patched up — the deployment cannot say what a request means when two
+/// credentials answer to the same identifier, or a schema id answers
+/// for another credential's identifier.
 pub fn build_catalog(documents: Vec<RegistryDocument>) -> Result<Catalog> {
     let catalog = Catalog::from_documents(documents).map_err(Error::from)?;
     for credential in &catalog.credentials {
         array_claims_declared(credential)?;
         never_disclosable(credential)?;
     }
+    check_identifier_collisions(&catalog)?;
     Ok(catalog)
+}
+
+/// The collision classes (fail-closed at load, `catalog_invalid`):
+///
+/// - two credentials sharing an identifier (the live registry publishes
+///   `uri:eu.ebw.oid.1` under two schemas — without this check the
+///   metadata advertisement silently keeps the first copy while
+///   `resolve()` refuses the id at request time: an
+///   advertised-but-unresolvable identifier, a metadata lie);
+/// - a credential's schema id colliding with ANOTHER credential's
+///   identifier (the silent fall-through shape: a stale id on the wrong
+///   document resolves single-match where a two-sided collision would
+///   refuse). A credential's OWN schema id matching its own identifier
+///   is self-consistency, not a collision.
+///
+/// Duplicate schema ids ALONE are NOT a collision: the TS11 model has
+/// one schema per credential type serving multiple formats (the pid
+/// schema declares both its dc+sd-jwt and mso_mdoc documents), so two
+/// format-credentials legitimately share a schema id — the
+/// resolve-by-schema-id arm multi-matches at request time and refuses
+/// (the runtime backstop, now with the honest `catalog_invalid` class).
+fn check_identifier_collisions(catalog: &Catalog) -> Result<()> {
+    use std::collections::HashMap;
+    let mut identifiers: HashMap<&str, &str> = HashMap::new();
+    for credential in &catalog.credentials {
+        let owner = credential.identifier.as_str();
+        if let Some(other) = identifiers.insert(credential.identifier.as_str(), owner) {
+            return Err(Error::catalog_invalid(format!(
+                "two catalog credentials share the identifier {}: {} and {}",
+                credential.identifier, other, owner
+            )));
+        }
+    }
+    // Cross collisions: a schema id answering for another credential's
+    // identifier — the silent fall-through.
+    for credential in &catalog.credentials {
+        if credential.schema_id.is_empty() {
+            continue;
+        }
+        if let Some(other) = identifiers.get(credential.schema_id.as_str()) {
+            if *other != credential.identifier.as_str() {
+                return Err(Error::catalog_invalid(format!(
+                    "credential {}'s schema id {} collides with {}'s identifier",
+                    credential.identifier, credential.schema_id, other
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A path into an array (`null` segment, which verifier-core accepts only
@@ -219,7 +276,7 @@ pub fn resolve<'a>(catalog: &'a Catalog, identifier: &str) -> Result<&'a Credent
             format!("no catalog credential matches {identifier}"),
         )),
         1 => Ok(matches[0]),
-        _ => Err(Error::unsupported_credential(format!(
+        _ => Err(Error::catalog_invalid(format!(
             "identifier {identifier} matches multiple catalog credentials"
         ))),
     }
