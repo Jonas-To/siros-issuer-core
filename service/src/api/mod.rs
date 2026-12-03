@@ -223,6 +223,9 @@ pub struct AppState {
     pub concurrency: std::sync::Arc<crate::concurrency::ConcurrencyGauge>,
     /// D6: the explicit request body limit.
     pub max_body_bytes: usize,
+    /// D12: the wrong-tx grinding threshold (the claim's lockout; 0 =
+    /// unlimited).
+    pub tx_code_max_attempts: u32,
     /// D8: the background tasks' heartbeats (refresh + sweeper) — the
     /// loops beat on every tick; a dead loop is visible to health.
     pub task_beats: std::sync::Arc<TaskBeats>,

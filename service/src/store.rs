@@ -38,6 +38,11 @@ pub struct AuthCodeBinding {
     pub credential_configuration_ids: Vec<String>,
 }
 
+/// D12: the serde skip helper for the zero-valued grinding counter.
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
 /// Mode B state (design §7.3): the sealed verifier-core OID4VP session —
 /// it carries the ephemeral response-encryption key, so it is sealed at
 /// rest — indexed by the opaque challenge handle that rides the request
@@ -90,6 +95,14 @@ pub struct SessionRecord {
     /// sha256 of the tx_code value (compared at /token); the descriptor
     /// shown to the user is `tx_code_spec`.
     pub tx_code_hash: Option<String>,
+    /// D12 (deployability): wrong `tx_code` attempts against this
+    /// session's pre-authorized code — the grinding counter. A code's
+    /// claim is single-use only on success, so a captured code could be
+    /// ground against tx_code for its whole TTL; at the configured
+    /// threshold the code burns (ErrorOccurred → Failed). Absent on
+    /// stored records (serde default) — the field is additive.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub tx_code_failures: u32,
     /// OID4VCI tx_code descriptor (input mode/length), safe to serve.
     pub tx_code_spec: Option<siros_issuer_core::oid4vci::TxCode>,
     /// Authorization-code grant only: the PAR binding and the minted
@@ -231,6 +244,7 @@ impl MemoryStore {
         code: &str,
         tx_code: Option<&str>,
         now: i64,
+        tx_code_max_attempts: u32,
     ) -> Result<SessionRecord> {
         let mut inner = self.lock()?;
         let id = inner
@@ -245,6 +259,19 @@ impl MemoryStore {
         if let Some(expected_hash) = &record.tx_code_hash {
             let given = tx_code.ok_or_else(|| Error::invalid_input("tx_code required"))?;
             if sha_hex(given) != *expected_hash {
+                // D12 (deployability): the grinding counter. A code's
+                // claim is single-use only on success (the check-before-
+                // claim), so a captured code could be ground against
+                // tx_code for its whole TTL; at the threshold the code
+                // BURNS (ErrorOccurred → Failed) — the attempt that
+                // crosses the threshold is also the last refusal the
+                // code ever answers. 0 = unlimited (the old posture).
+                record.tx_code_failures = record.tx_code_failures.saturating_add(1);
+                if tx_code_max_attempts > 0 && record.tx_code_failures >= tx_code_max_attempts {
+                    record.state = machine(record.state, SessionEvent::ErrorOccurred)?;
+                    record.history.push((now, record.state.label().to_owned()));
+                    return Err(Error::invalid_input("tx_code attempts exhausted"));
+                }
                 return Err(Error::invalid_input("tx_code mismatch"));
             }
         }
@@ -730,6 +757,7 @@ pub trait SessionStore: Send + Sync {
         code: &str,
         tx_code: Option<&str>,
         now: i64,
+        tx_code_max_attempts: u32,
     ) -> Result<SessionRecord>;
 
     /// Mode A authorize-complete: seal subject data, mint the
@@ -936,8 +964,9 @@ impl SessionStore for MemoryStore {
         code: &str,
         tx_code: Option<&str>,
         now: i64,
+        tx_code_max_attempts: u32,
     ) -> Result<SessionRecord> {
-        MemoryStore::claim_pre_auth_code(self, code, tx_code, now)
+        MemoryStore::claim_pre_auth_code(self, code, tx_code, now, tx_code_max_attempts)
     }
 
     async fn complete_authorization(

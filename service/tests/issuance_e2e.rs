@@ -536,6 +536,9 @@ async fn spawn_service_with_config(
             0,
         )),
         max_body_bytes: config.service.max_body_bytes,
+        // D12: the fixture default (the threshold; 0 would disable
+        // the grinding lockout under test).
+        tx_code_max_attempts: config.session.tx_code_max_attempts,
         // D8/D13: the harness beats (intervals 0 — the harness runs no
         // background loops) and the no-op-meter metrics.
         task_beats: std::sync::Arc::new(siros_issuer_service::api::TaskBeats::default()),
@@ -4015,6 +4018,7 @@ async fn retention_sweeper_expires_purges_and_hard_deletes() {
         tx_code_spec: None,
         auth: None,
         auth_code_hash: None,
+        tx_code_failures: 0,
         challenge_jkt: None,
         mode_b: None,
         c_nonce: "n".to_owned(),
@@ -6143,6 +6147,201 @@ async fn the_readiness_probe_reports_the_dependencies() {
         .unwrap();
     assert_eq!(health["status"], "ok");
     assert_eq!(health["tasks_stale"], false);
+}
+
+/// D12 (deployability): the tx_code grinding arc, part 1 — below the
+/// threshold the code survives. A wrong tx refuses (and counts), but a
+/// retry with the CORRECT tx succeeds: the claim is single-use only on
+/// success, and the lockout has not tripped. The fixture threshold is 5.
+#[tokio::test]
+async fn wrong_tx_grinding_below_the_threshold_keeps_the_code() {
+    let (signer, private) = test_signer();
+    let public = siros_issuer_core::signer::Signer::public_jwk(&signer).unwrap();
+    let svc = spawn_service_full(
+        Arc::new(PermitPdp),
+        x_allocator(),
+        Arc::new(signer),
+        public,
+        signer_cert_chain(&private),
+        false,
+        None,
+        siros_issuer_service::config::PreAuthorizedClientAuth::Required,
+        None,
+        None,
+        suite_client_registry(),
+    )
+    .await;
+    let service = TestService {
+        base: svc.base,
+        signer: siros_issuer_core::signer::JwkSigner::new(private).unwrap(),
+    };
+    let client = reqwest::Client::new();
+    let integrator = ec_key();
+    let (created, _) = create_session(
+        &service,
+        &integrator,
+        json!({"credential": "urn:eudi:pid:1", "subject": {"given_name": "G", "family_name": "H"}, "grant": {"tx_code": {"value": "654321"}}}),
+    )
+    .await;
+    let body: Value = created.json().await.unwrap();
+    let offer_uri = body["offer_uri"].as_str().unwrap().to_owned();
+    let offer: Value = client
+        .get(format!(
+            "{}{}",
+            service.base,
+            offer_uri.trim_start_matches(ISSUER_BASE)
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let code = offer["grants"][GRANT_PRE_AUTHORIZED_CODE]["pre-authorized_code"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Four wrong attempts (the threshold is 5): each refuses with the
+    // mismatch class, and the code survives them all.
+    for _ in 0..4 {
+        let response = client
+            .post(format!("{}/token", service.base))
+            .form(&token_form(&[
+                ("grant_type", GRANT_PRE_AUTHORIZED_CODE.to_owned()),
+                ("pre_authorized_code", code.clone()),
+                ("tx_code", "000000".to_owned()),
+            ]))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+        let refused: Value = response.json().await.unwrap();
+        assert_eq!(refused["error"], "invalid_grant", "the mismatch class");
+    }
+
+    // The correct tx succeeds — the code was never burned.
+    let token: Value = client
+        .post(format!("{}/token", service.base))
+        .form(&token_form(&[
+            ("grant_type", GRANT_PRE_AUTHORIZED_CODE.to_owned()),
+            ("pre_authorized_code", code),
+            ("tx_code", "654321".to_owned()),
+        ]))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        token["token_type"], "Bearer",
+        "the correct tx redeems: {token}"
+    );
+}
+
+/// D12 (deployability): the tx_code grinding arc, part 2 — at the
+/// threshold the code BURNS. The 5th wrong attempt crosses the lockout
+/// (the crossing refusal is the code's last answer), and the CORRECT tx
+/// afterward is refused: a captured code cannot be ground for its TTL.
+#[tokio::test]
+async fn the_grinding_threshold_burns_the_code() {
+    let (signer, private) = test_signer();
+    let public = siros_issuer_core::signer::Signer::public_jwk(&signer).unwrap();
+    let svc = spawn_service_full(
+        Arc::new(PermitPdp),
+        x_allocator(),
+        Arc::new(signer),
+        public,
+        signer_cert_chain(&private),
+        false,
+        None,
+        siros_issuer_service::config::PreAuthorizedClientAuth::Required,
+        None,
+        None,
+        suite_client_registry(),
+    )
+    .await;
+    let service = TestService {
+        base: svc.base,
+        signer: siros_issuer_core::signer::JwkSigner::new(private).unwrap(),
+    };
+    let client = reqwest::Client::new();
+    let integrator = ec_key();
+    let (created, _) = create_session(
+        &service,
+        &integrator,
+        json!({"credential": "urn:eudi:pid:1", "subject": {"given_name": "I", "family_name": "J"}, "grant": {"tx_code": {"value": "654321"}}}),
+    )
+    .await;
+    let body: Value = created.json().await.unwrap();
+    let offer_uri = body["offer_uri"].as_str().unwrap().to_owned();
+    let offer: Value = client
+        .get(format!(
+            "{}{}",
+            service.base,
+            offer_uri.trim_start_matches(ISSUER_BASE)
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let code = offer["grants"][GRANT_PRE_AUTHORIZED_CODE]["pre-authorized_code"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Grind to the threshold: the 5th wrong attempt is the crossing one
+    // — the "exhausted" refusal, and the code burns with it.
+    for i in 0..5 {
+        let response = client
+            .post(format!("{}/token", service.base))
+            .form(&token_form(&[
+                ("grant_type", GRANT_PRE_AUTHORIZED_CODE.to_owned()),
+                ("pre_authorized_code", code.clone()),
+                ("tx_code", "000000".to_owned()),
+            ]))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+        let refused: Value = response.json().await.unwrap();
+        if i == 4 {
+            assert_eq!(
+                refused["error_description"], "tx_code attempts exhausted",
+                "the crossing attempt names the burn: {refused}"
+            );
+        } else {
+            assert_eq!(
+                refused["error_description"], "tx_code mismatch",
+                "below the threshold: the mismatch class"
+            );
+        }
+    }
+
+    // The CORRECT tx afterward is refused — the code burned (Failed).
+    let response = client
+        .post(format!("{}/token", service.base))
+        .form(&token_form(&[
+            ("grant_type", GRANT_PRE_AUTHORIZED_CODE.to_owned()),
+            ("pre_authorized_code", code.clone()),
+            ("tx_code", "654321".to_owned()),
+        ]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        reqwest::StatusCode::BAD_REQUEST,
+        "the burned code refuses the correct tx too"
+    );
+    let refused: Value = response.json().await.unwrap();
+    assert_ne!(
+        refused["error_description"], "tx_code mismatch",
+        "not a mismatch — the burn"
+    );
 }
 
 /// SD-JWT VC type metadata `sd: "never"`: the claim rides the signed

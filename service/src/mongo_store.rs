@@ -429,6 +429,7 @@ impl SessionStore for MongoStore {
         code: &str,
         tx_code: Option<&str>,
         now: i64,
+        tx_code_max_attempts: u32,
     ) -> Result<SessionRecord> {
         use sha2::{Digest, Sha256};
         let code_hash = hex(&Sha256::digest(code.as_bytes()));
@@ -449,6 +450,50 @@ impl SessionStore for MongoStore {
         if let Some(expected_hash) = &record.tx_code_hash {
             let given = tx_code.ok_or_else(|| Error::invalid_input("tx_code required"))?;
             if hex(&Sha256::digest(given.as_bytes())) != *expected_hash {
+                // D12 (deployability): the grinding counter, atomically
+                // ($inc) — replica-safe by construction. At the threshold
+                // the code BURNS (ErrorOccurred → Failed): the crossing
+                // attempt is also the code's last refusal. 0 = unlimited.
+                let bumped = self
+                    .sessions
+                    .find_one_and_update(
+                        doc! {
+                            "pre_authorized_code_hash": &code_hash,
+                            "record.state": SessionState::Offered.label(),
+                        },
+                        doc! { "$inc": { "record.tx_code_failures": 1 } },
+                    )
+                    .with_options(
+                        FindOneAndUpdateOptions::builder()
+                            .return_document(ReturnDocument::After)
+                            .build(),
+                    )
+                    .max_time(OPERATION_TIMEOUT)
+                    .await
+                    .map_err(mongo_error)?
+                    .ok_or_else(|| Error::invalid_input("unknown pre-authorized code"))?;
+                let failures = record_of(&bumped)?.tx_code_failures;
+                if tx_code_max_attempts > 0 && failures >= tx_code_max_attempts {
+                    self.sessions
+                        .update_one(
+                            doc! {
+                                "pre_authorized_code_hash": &code_hash,
+                                "record.state": SessionState::Offered.label(),
+                            },
+                            doc! {
+                                "$set": {
+                                    "record.state": SessionState::Failed.label(),
+                                    "record.tx_code_failures": failures,
+                                },
+                                "$push": {
+                                    "record.history": [now, SessionState::Failed.label()],
+                                },
+                            },
+                        )
+                        .await
+                        .map_err(mongo_error)?;
+                    return Err(Error::invalid_input("tx_code attempts exhausted"));
+                }
                 return Err(Error::invalid_input("tx_code mismatch"));
             }
         }

@@ -266,6 +266,7 @@ pub async fn create_session(
         pre_authorized_code_sealed: Some(sealed_code),
         tx_code_hash,
         tx_code_spec,
+        tx_code_failures: 0,
         auth: None,
         auth_code_hash: None,
         challenge_jkt: None,

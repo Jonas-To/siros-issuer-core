@@ -232,8 +232,12 @@ by the raw request path, so the offer budget keyed per offer-uuid, never
 firing across offers and instead throttling the same wallet's legitimate
 re-fetches); the availability batch (D5, D6, D7, D9, D21); the
 observability + multi-replica batch (D8, D13, D14, D15, D20, D1, D2, D10,
-D11, D18). **20 of 21 findings fixed.** D12 (the `tx_code` per-code failure
-counter) is deferred to its own PR — it needs a session-record shape change.
+D11, D18). **All 21 findings fixed.** D12 (the `tx_code` per-code failure counter)
+landed last: `SessionRecord` gained `tx_code_failures` (the additive,
+serde-defaulted grinding counter), the claim counts wrong attempts and at
+the configured threshold (`[session] tx_code_max_attempts`, default 5,
+0 = unlimited) the code burns (`ErrorOccurred` → `Failed`) — the
+service-crate record made the shape change release-free.
 
 The one honest deviation inside D18: the driver's Update/InsertOne actions
 expose no `max_time` at all (mongodb 3.9's own surface), so the uniform

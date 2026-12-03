@@ -552,6 +552,14 @@ pub struct SessionCfg {
     /// secrecy (0600, or a secret manager in production).
     #[serde(default)]
     pub vault_key_path: Option<std::path::PathBuf>,
+    /// D12 (deployability): the wrong-`tx_code` grinding threshold —
+    /// the Nth wrong attempt against a pre-authorized code BURNS the
+    /// code (fail-closed: a captured code cannot be ground for its
+    /// whole TTL; the claim is single-use only on success, so nothing
+    /// else bounded the grinding but the global token budget). 0 =
+    /// unlimited (the old posture).
+    #[serde(default = "default_tx_code_max_attempts")]
+    pub tx_code_max_attempts: u32,
     /// D11 (deployability): the public-nonce ring size — how many live
     /// nonces the issuer remembers for proof verification. The
     /// hardcoded 8 let nine concurrent minters evict the first wallet's
@@ -569,6 +577,10 @@ fn default_public_nonce_slots() -> usize {
     8
 }
 
+fn default_tx_code_max_attempts() -> u32 {
+    5
+}
+
 impl Default for SessionCfg {
     fn default() -> Self {
         Self {
@@ -578,6 +590,7 @@ impl Default for SessionCfg {
             sweep_interval_seconds: default_sweep_interval_seconds(),
             vault_key_path: None,
             public_nonce_slots: default_public_nonce_slots(),
+            tx_code_max_attempts: default_tx_code_max_attempts(),
         }
     }
 }

@@ -149,6 +149,10 @@ sweep_interval_seconds = 60
 # deployment; the operator owns the file's secrecy (0600, or a secret
 # manager in production).
 # vault_key_path = "/run/secrets/issuer-vault-key"
+# D12 (deployability): the wrong-tx_code grinding threshold — the Nth
+# wrong attempt against a pre-authorized code BURNS the code (fail-closed:
+# a captured code cannot be ground for its whole TTL). 0 = unlimited.
+# tx_code_max_attempts = 5
 # D11 (deployability): the public-nonce ring size — how many live
 # nonces the issuer remembers for proof verification. The default 8
 # let nine concurrent minters evict the first wallet's nonce

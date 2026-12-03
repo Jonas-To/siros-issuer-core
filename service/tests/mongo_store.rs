@@ -53,6 +53,7 @@ fn record(id: &SessionId, state: St, expires_at: i64) -> SessionRecord {
         pre_authorized_code_hash: Some(format!("pre-{}", id.as_str())),
         pre_authorized_code_sealed: Some(vec![4, 5, 6]),
         tx_code_hash: None,
+        tx_code_failures: 0,
         transaction_id_hash: None,
         pending_holder_jwks: None,
         identity_match_sealed: None,
@@ -128,8 +129,8 @@ async fn pre_authorized_claim_is_single_use_across_concurrent_claims() {
 
     // Two concurrent claims: exactly one wins.
     let (a, b) = tokio::join!(
-        store.claim_pre_auth_code(&code, None, NOW),
-        store.claim_pre_auth_code(&code, None, NOW),
+        store.claim_pre_auth_code(&code, None, NOW, 0),
+        store.claim_pre_auth_code(&code, None, NOW, 0),
     );
     let winners = [a.is_ok(), b.is_ok()].iter().filter(|w| **w).count();
     assert_eq!(winners, 1, "exactly one concurrent claim wins");
@@ -141,7 +142,7 @@ async fn pre_authorized_claim_is_single_use_across_concurrent_claims() {
     }
 
     // A third claim (sequential) also misses (already redeemed).
-    let again = store.claim_pre_auth_code(&code, None, NOW).await;
+    let again = store.claim_pre_auth_code(&code, None, NOW, 0).await;
     assert!(again.is_err(), "the code is spent");
 }
 

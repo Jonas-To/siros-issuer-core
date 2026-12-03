@@ -379,6 +379,7 @@ async fn run(config_path: &str) -> siros_issuer_core::Result<()> {
             config.service.max_concurrency,
         )),
         max_body_bytes: config.service.max_body_bytes,
+        tx_code_max_attempts: config.session.tx_code_max_attempts,
         // D8: the tasks' heartbeats (both set to now at startup; the
         // loops take over). D13: the request metrics instruments.
         task_beats: {

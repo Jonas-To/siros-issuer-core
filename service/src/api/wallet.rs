@@ -625,7 +625,7 @@ pub async fn token(
             let tx = get("tx_code");
             state
                 .sessions
-                .claim_pre_auth_code(&code, tx.as_deref(), now)
+                .claim_pre_auth_code(&code, tx.as_deref(), now, state.tx_code_max_attempts)
                 .await
                 .map_err(oauth_err)?
         }
@@ -1704,6 +1704,7 @@ async fn par_inner(
         identity_match_sealed: None,
         pre_authorized_code_sealed: None,
         tx_code_hash: None,
+        tx_code_failures: 0,
         tx_code_spec: None,
         auth: Some(crate::store::AuthCodeBinding {
             client_id: request.client_id.clone(),
