@@ -81,6 +81,9 @@ ciborium = "0.2"
 rcgen = "0.14"
 rustls-pki-types = "1"
 tempfile = "3"
+# The rate-limit keying test drives the middleware through the router
+# via oneshot (deployability D4).
+tower = { version = "0.5", features = ["util"] }
 
 # testutil (wallet-side test tooling — wallet emulation, present/KB-JWT
 # construction) is a dev-only feature activation of the pinned

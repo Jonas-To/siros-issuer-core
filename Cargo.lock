@@ -3411,6 +3411,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "toml",
+ "tower 0.5.3",
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",

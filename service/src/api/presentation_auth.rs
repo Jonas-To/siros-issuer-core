@@ -42,7 +42,11 @@ fn err(error: Error) -> Response {
         code::INVALID_INPUT => StatusCode::BAD_REQUEST,
         code::ILLEGAL_TRANSITION => StatusCode::CONFLICT,
         code::CONFIGURATION => StatusCode::SERVICE_UNAVAILABLE,
-        code::PDP_DENIED | code::PDP_UNAVAILABLE => StatusCode::FORBIDDEN,
+        // D19 (deployability): the one error-class table — the PDP
+        // being UNREACHABLE is a server fault (503), not a denial
+        // (403); a denied presentation stays 403.
+        code::PDP_DENIED => StatusCode::FORBIDDEN,
+        code::PDP_UNAVAILABLE => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (

@@ -23,13 +23,16 @@ type HandlerResult<T> = std::result::Result<T, (axum::http::StatusCode, Json<Val
 
 /// A uniform API error shape with the stable refusal code.
 pub fn api_error(error: Error) -> (StatusCode, Json<Value>) {
+    // D19 (deployability): the one error-class table — a dependency
+    // outage is `temporarily_unavailable`-class (503), aligned with
+    // the token endpoint's #9 mapping and the wallet surface, not its
+    // own 502 spelling.
     let status = match error.code {
         "invalid_input" => StatusCode::BAD_REQUEST,
         "unsupported_credential" => StatusCode::NOT_FOUND,
         "illegal_transition" => StatusCode::CONFLICT,
         "pdp_denied" => StatusCode::FORBIDDEN,
-        "pdp_unavailable" | "configuration" => StatusCode::SERVICE_UNAVAILABLE,
-        "transport" => StatusCode::BAD_GATEWAY,
+        "pdp_unavailable" | "configuration" | "transport" => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (
@@ -157,11 +160,14 @@ pub async fn create_session(
 
     // Mint the pre-authorized offer (single-use, hashed at rest).
     let now = now_unix();
+    // D17: the TTL knobs are wired — the configured default, clamped to
+    // the configured max (previously hardcoded 300/3600 while the
+    // config knobs sat validated-but-unread).
     let ttl = body
         .get("ttl_seconds")
         .and_then(Value::as_i64)
-        .unwrap_or(300)
-        .clamp(1, 3600);
+        .unwrap_or(state.session_default_ttl_seconds)
+        .clamp(1, state.session_max_ttl_seconds);
     let pre_authorized_code = random_handle("pac_", 24);
     // The tx_code value: supplied by the caller when the deployment needs a
     // FIXED code (conformance fixtures pin vci.static_tx_code — the suite

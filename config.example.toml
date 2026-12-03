@@ -16,11 +16,6 @@ url = "https://issuer.example.org"
 [service]
 bind = "127.0.0.1:8080"
 
-[session]
-default_ttl_seconds = 300
-max_ttl_seconds = 3600
-retention_after_final_seconds = 86400
-
 # ── Signing key (P1: required for issuance) ─────────────────────────────
 # JWK JSON. Absent: an ephemeral dev key is generated per process
 # (development only — restarts rotate the key).

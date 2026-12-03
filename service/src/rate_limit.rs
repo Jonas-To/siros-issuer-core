@@ -240,25 +240,35 @@ pub async fn rate_limit_middleware(
     let remote = request.extensions().get::<std::net::SocketAddr>().copied();
     let client = client_key(remote.as_ref());
     let now = crate::status::now_unix();
-    // Which counter serves this request (None = unlimited: metadata
-    // GETs, JWKS, health, the backend session API — the rate-sensitive
-    // wallet surface only).
-    let counter: Option<std::sync::Arc<dyn RateCounter>> = match (method.as_str(), path.as_str()) {
-        ("GET", p) if p.starts_with("/credential-offer/") => Some(limits.inner.offer.clone()),
-        ("POST", "/token") => Some(limits.inner.token.clone()),
-        ("POST", "/credential") | ("POST", "/batch-credential") => {
-            Some(limits.inner.credential.clone())
-        }
-        ("POST", "/authorization-challenge") => Some(limits.inner.challenge.clone()),
-        ("POST", p) if p.starts_with("/authorization-challenge/response/") => {
-            // The Mode B response callback — the challenge budget
-            // (a wallet answering the challenge it was given).
-            Some(limits.inner.challenge.clone())
-        }
-        _ => None,
-    };
+    // Which counter serves this request, keyed by the ENDPOINT (None =
+    // unlimited: metadata GETs, JWKS, health, the backend session API —
+    // the rate-sensitive wallet surface only). D22 (found by the D4
+    // test): the window key was the raw path — for the offer GET that
+    // is the offer's OWN uuid, so the budget never fired across
+    // offers (each unique uuid its own bucket) and instead throttled
+    // the same wallet's legitimate re-fetches of one offer. The key is
+    // the endpoint, as the per-endpoint budgets are documented.
+    let counter: Option<(&str, std::sync::Arc<dyn RateCounter>)> =
+        match (method.as_str(), path.as_str()) {
+            ("GET", p) if p.starts_with("/credential-offer/") => {
+                Some(("offer", limits.inner.offer.clone()))
+            }
+            ("POST", "/token") => Some(("token", limits.inner.token.clone())),
+            ("POST", "/credential") | ("POST", "/batch-credential") => {
+                Some(("credential", limits.inner.credential.clone()))
+            }
+            ("POST", "/authorization-challenge") => {
+                Some(("challenge", limits.inner.challenge.clone()))
+            }
+            ("POST", p) if p.starts_with("/authorization-challenge/response/") => {
+                // The Mode B response callback — the challenge budget
+                // (a wallet answering the challenge it was given).
+                Some(("challenge", limits.inner.challenge.clone()))
+            }
+            _ => None,
+        };
     let result = match counter {
-        Some(counter) => counter.allow(&path, &client, now).await,
+        Some((endpoint, counter)) => counter.allow(endpoint, &client, now).await,
         None => Ok(true),
     };
     match result {

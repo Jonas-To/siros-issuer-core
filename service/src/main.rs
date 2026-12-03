@@ -337,6 +337,8 @@ async fn run(config_path: &str) -> siros_issuer_core::Result<()> {
         allocator,
         events_tx,
         credential_validity_seconds: config.issuance.credential_validity_seconds,
+        session_default_ttl_seconds: config.session.default_ttl_seconds as i64,
+        session_max_ttl_seconds: config.session.max_ttl_seconds as i64,
         access_token_ttl_seconds: config.issuance.access_token_ttl_seconds,
         c_nonce_ttl_seconds: config.issuance.c_nonce_ttl_seconds,
         rulebooks: config.zk.rulebooks.clone(),
@@ -414,12 +416,19 @@ async fn run(config_path: &str) -> siros_issuer_core::Result<()> {
         .await
         .map_err(|e| siros_issuer_core::Error::configuration(format!("binding {bind}: {e}")))?;
     tracing::info!("listening on {bind}");
-    axum::serve(listener, api::router(state))
-        .with_graceful_shutdown(async {
-            tokio::signal::ctrl_c().await.ok();
-        })
-        .await
-        .map_err(|e| siros_issuer_core::Error::transport(format!("server: {e}")))?;
+    // D4 (deployability): the peer address rides the ConnectInfo
+    // extension — the rate limiter keys per-client on it. Without this
+    // every request keyed "unknown" and each budget was one global
+    // pool across all wallets.
+    axum::serve(
+        listener,
+        api::router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async {
+        tokio::signal::ctrl_c().await.ok();
+    })
+    .await
+    .map_err(|e| siros_issuer_core::Error::transport(format!("server: {e}")))?;
     Ok(())
 }
 

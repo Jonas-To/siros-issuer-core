@@ -72,6 +72,14 @@ impl StatusAllocator for RecordingAllocator {
         &self,
         _exp: Option<String>,
     ) -> siros_issuer_core::Result<siros_issuer_core::status_client::StatusRef> {
+        // D5/D19 (deployability) test surface: an allocator whose list
+        // URL says "failing" refuses with a transport-class error — a
+        // status-service outage, per instance (no cross-test state).
+        if self.list_url.as_str().contains("failing") {
+            return Err(siros_issuer_core::Error::transport(
+                "status service down (test)",
+            ));
+        }
         Ok(siros_issuer_core::status_client::StatusRef {
             list_url: self.list_url.clone(),
             index: self.next_index.fetch_add(1, Ordering::SeqCst),
@@ -519,6 +527,9 @@ async fn spawn_service_with_config(
         credential_validity_seconds: 3600,
         access_token_ttl_seconds: 300,
         c_nonce_ttl_seconds: 300,
+        // D17: the session TTL knobs, wired through the test config.
+        session_default_ttl_seconds: config.session.default_ttl_seconds as i64,
+        session_max_ttl_seconds: config.session.max_ttl_seconds as i64,
         rulebooks: config.zk.rulebooks.clone(),
         circuit_manifest,
         rate_limit: config.rate_limit.clone(),
@@ -5778,6 +5789,172 @@ async fn nested_claims_reach_the_wallet_at_their_own_path() {
     assert_eq!(verified.claims["home"], json!({"country": "SE"}));
     assert_eq!(verified.claims["work"], json!({"country": "NO"}));
     assert!(verified.claims.get("country").is_none());
+}
+
+/// D17 (deployability): the session TTL knobs are wired — a configured
+/// default is the session's expiry when the request carries no
+/// ttl_seconds (previously a hardcoded 300 while the knobs sat
+/// validated-but-unread at startup), and the configured max clamps a
+/// request above it.
+#[tokio::test]
+async fn the_session_ttl_knobs_are_wired() {
+    let mut config = fixture_config();
+    config.session.default_ttl_seconds = 600;
+    config.session.max_ttl_seconds = 1200;
+    let (signer, private) = test_signer();
+    let public = siros_issuer_core::signer::Signer::public_jwk(&signer).unwrap();
+    let service = spawn_service_with_config(
+        config,
+        Arc::new(PermitPdp),
+        x_allocator(),
+        Arc::new(signer),
+        public.clone(),
+        signer_cert_chain(&private),
+        false,
+        None,
+        siros_issuer_service::config::PreAuthorizedClientAuth::Required,
+        None,
+        None,
+        suite_client_registry(),
+        None,
+    )
+    .await;
+    let service = TestService {
+        base: service.base,
+        signer: siros_issuer_core::signer::JwkSigner::new(private).unwrap(),
+    };
+
+    // 1. No ttl_seconds: the configured default (600), not the old 300.
+    let now = now_unix();
+    let (created, _) = create_session(
+        &service,
+        &ec_key(),
+        json!({"credential": "urn:eudi:pid:1", "subject": {"given_name": "A", "family_name": "B"}}),
+    )
+    .await;
+    let body: Value = created.json().await.unwrap();
+    let expires = body["expires_at_unix"].as_i64().expect("expires_at_unix");
+    assert!(
+        (595..=700).contains(&(expires - now)),
+        "the configured default (600) rides the session: {expires} - {now}"
+    );
+
+    // 2. A request above the max: clamped to 1200, not the old 3600.
+    let now = now_unix();
+    let (created, _) = create_session(
+        &service,
+        &ec_key(),
+        json!({"credential": "urn:eudi:pid:1", "ttl_seconds": 99999, "subject": {"given_name": "A", "family_name": "B"}}),
+    )
+    .await;
+    let body: Value = created.json().await.unwrap();
+    let expires = body["expires_at_unix"].as_i64().expect("expires_at_unix");
+    assert!(
+        (1195..=1300).contains(&(expires - now)),
+        "the configured max (1200) clamps the session: {expires} - {now}"
+    );
+}
+
+/// D5/D19 (deployability): a status-service outage at issuance names
+/// its class — 503 `temporarily_unavailable` on the credential path,
+/// never the old 400 `invalid_credential_request` client shape (the
+/// exact error-class dishonesty #9 fixed for the token endpoint).
+#[tokio::test]
+async fn a_status_service_outage_names_its_class() {
+    let (signer, private) = test_signer();
+    let public = siros_issuer_core::signer::Signer::public_jwk(&signer).unwrap();
+    let failing = Arc::new(RecordingAllocator {
+        list_url: Url::parse("http://127.0.0.1:9/lists/failing").unwrap(),
+        next_index: AtomicU64::new(0),
+        updates: Mutex::new(Vec::new()),
+    });
+    let service = spawn_service_with_config(
+        fixture_config(),
+        Arc::new(PermitPdp),
+        failing,
+        Arc::new(signer),
+        public.clone(),
+        signer_cert_chain(&private),
+        false,
+        None,
+        siros_issuer_service::config::PreAuthorizedClientAuth::Required,
+        None,
+        None,
+        suite_client_registry(),
+        None,
+    )
+    .await;
+    let service = TestService {
+        base: service.base,
+        signer: siros_issuer_core::signer::JwkSigner::new(private).unwrap(),
+    };
+
+    // The full loop up to the credential request; the allocation (the
+    // first status-service call on the issuance path) fails there.
+    // The harness binds port 0; the offer URI carries the configured
+    // issuer base — resolve it against the spawned service (the
+    // wallet_redeem pattern).
+    let (created, _) = create_session(
+        &service,
+        &ec_key(),
+        json!({"credential": "urn:eudi:pid:1", "subject": {"given_name": "A", "family_name": "B"}}),
+    )
+    .await;
+    let body: Value = created.json().await.unwrap();
+    let offer_path = body["offer_uri"]
+        .as_str()
+        .unwrap()
+        .trim_start_matches(ISSUER_BASE);
+    let offer: Value = reqwest::Client::new()
+        .get(format!("{}{}", service.base, offer_path))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let code = offer["grants"][GRANT_PRE_AUTHORIZED_CODE]["pre-authorized_code"]
+        .as_str()
+        .unwrap();
+    let token: Value = reqwest::Client::new()
+        .post(format!("{}/token", service.base))
+        .form(&token_form(&[
+            ("grant_type", GRANT_PRE_AUTHORIZED_CODE.to_owned()),
+            ("pre_authorized_code", code.to_string()),
+        ]))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let holder = ec_key();
+    let proof = proof_jwt(
+        &holder,
+        &Url::parse(ISSUER_BASE).unwrap(),
+        token["c_nonce"].as_str().unwrap(),
+    );
+    let response = reqwest::Client::new()
+        .post(format!("{}/credential", service.base))
+        .bearer_auth(token["access_token"].as_str().unwrap())
+        .json(&json!({
+            "credential_configuration_id": offer["credential_configuration_ids"][0],
+            "proof": { "proof_type": "jwt", "jwt": proof },
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        "a status-service outage is a server fault"
+    );
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(
+        body["error"], "temporarily_unavailable",
+        "the code names the class, per #9: {body}"
+    );
 }
 
 /// SD-JWT VC type metadata `sd: "never"`: the claim rides the signed

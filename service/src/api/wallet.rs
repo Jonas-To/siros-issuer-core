@@ -31,6 +31,9 @@ type HandlerResult<T> = std::result::Result<T, Response>;
 
 fn err(error: Error) -> Response {
     use siros_issuer_core::error::code;
+    // D19 (deployability): the one error-class table — a server-side
+    // fault (configuration, a dependency outage, the PDP unreachable)
+    // names its class: 503, never a 500/400 client shape.
     let status = match error.code {
         code::INVALID_INPUT => StatusCode::BAD_REQUEST,
         // A malformed credential request is a 400, never a 500 (issue
@@ -39,7 +42,11 @@ fn err(error: Error) -> Response {
         code::INVALID_CREDENTIAL_REQUEST => StatusCode::BAD_REQUEST,
         code::UNSUPPORTED_CREDENTIAL => StatusCode::NOT_FOUND,
         code::ILLEGAL_TRANSITION => StatusCode::CONFLICT,
-        code::CONFIGURATION => StatusCode::SERVICE_UNAVAILABLE,
+        // The server-fault classes (issue #9 / D5): `temporarily_
+        // unavailable`, the status follows the class.
+        code::CONFIGURATION | code::TRANSPORT | code::PDP_UNAVAILABLE => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (
@@ -62,16 +69,30 @@ fn credential_err(state: &AppState, error: &Error) -> Response {
     // c_nonce/c_nonce_expires_in are NOT members (the wallet fetches a
     // fresh nonce from the nonce endpoint).
     let _ = state;
-    let vci_code = match error.code {
-        code::INVALID_PROOF => "invalid_proof",
-        code::INVALID_NONCE => "invalid_nonce",
-        code::UNSUPPORTED_CREDENTIAL => "unknown_credential_configuration",
-        code::UNKNOWN_CREDENTIAL_IDENTIFIER => "unknown_credential_identifier",
-        code::INVALID_CREDENTIAL_REQUEST | code::INVALID_INPUT => "invalid_credential_request",
-        _ => "invalid_credential_request",
+    // D19 (deployability): the one error-class table. The server-fault
+    // classes (a status-service outage above all — the TRANSPORT that
+    // used to land in the fallthrough as a 400 client error) answer
+    // 503 with the honest class. Never suite-relevant: the conformance
+    // stub always answers, so no negative test ever sees this arm.
+    let (status, vci_code) = match error.code {
+        code::INVALID_PROOF => (StatusCode::BAD_REQUEST, "invalid_proof"),
+        code::INVALID_NONCE => (StatusCode::BAD_REQUEST, "invalid_nonce"),
+        code::UNSUPPORTED_CREDENTIAL => {
+            (StatusCode::BAD_REQUEST, "unknown_credential_configuration")
+        }
+        code::UNKNOWN_CREDENTIAL_IDENTIFIER => {
+            (StatusCode::BAD_REQUEST, "unknown_credential_identifier")
+        }
+        code::INVALID_CREDENTIAL_REQUEST | code::INVALID_INPUT => {
+            (StatusCode::BAD_REQUEST, "invalid_credential_request")
+        }
+        code::CONFIGURATION | code::TRANSPORT | code::PDP_UNAVAILABLE => {
+            (StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable")
+        }
+        _ => (StatusCode::BAD_REQUEST, "invalid_credential_request"),
     };
     (
-        StatusCode::BAD_REQUEST,
+        status,
         Json(json!({
             "error": vci_code,
             "error_description": error.message,
@@ -1661,7 +1682,9 @@ async fn par_inner(
         notification_id,
         revoked: false,
         created_at_unix: now,
-        expires_at_unix: now + 3600,
+        // D17: the PAR session lives the configured session max
+        // (previously a hardcoded 3600).
+        expires_at_unix: now + state.session_max_ttl_seconds,
         refresh_token_hash: None,
         refresh_token_expires_unix: None,
         refresh_dpop_jkt: None,
@@ -1678,7 +1701,8 @@ async fn par_inner(
         StatusCode::CREATED,
         Json(ParReply {
             request_uri: format!("urn:ietf:params:oauth:request_uri/{offer_uuid}"),
-            expires_in: 3600,
+            // D17: the configured session max, not a hardcoded 3600.
+            expires_in: state.session_max_ttl_seconds,
         }),
     ))
 }

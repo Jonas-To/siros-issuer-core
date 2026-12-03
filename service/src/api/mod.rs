@@ -185,6 +185,12 @@ pub struct AppState {
     pub credential_validity_seconds: i64,
     pub access_token_ttl_seconds: i64,
     pub c_nonce_ttl_seconds: i64,
+    /// D17 (deployability): the session TTL knobs, wired. The defaults
+    /// are config's (`[session] default_ttl_seconds` / `max_ttl_seconds`)
+    /// — previously validated at startup and then read by no handler,
+    /// a config lie of the exact kind the #4 principle forbids.
+    pub session_default_ttl_seconds: i64,
+    pub session_max_ttl_seconds: i64,
     /// RFC 6749 §6 refresh tokens (gap 1, design §12.1's third grant):
     /// None ⇒ the grant is off — `unsupported_grant_type` at /token,
     /// nothing minted, nothing advertised in the AS metadata.
