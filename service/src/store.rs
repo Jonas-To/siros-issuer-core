@@ -692,6 +692,13 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// stored hashed; backends must not attach meaning to them.
 #[async_trait::async_trait]
 pub trait SessionStore: Send + Sync {
+    /// D15 (deployability): the readiness probe. The reference store
+    /// is always ready; the shared store answers for real. Never
+    /// spends anything (no reads, no writes, no session touched).
+    async fn ping(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Insert a session created by the backend session API (creation
     /// index: offer uuid, notification id). Refuses duplicate ids.
     async fn insert(&self, record: SessionRecord) -> Result<()>;

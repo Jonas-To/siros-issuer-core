@@ -528,7 +528,16 @@ pub async fn session_events(
                     yield Ok(Event::default().data(data.to_string()));
                 }
                 Ok(_) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                // D20 (deployability): a slow subscriber silently missed
+                // events before — the operator saw nothing. Count it,
+                // log it (identifiers only, per the PII discipline).
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(
+                        session = %session_id.as_str(),
+                        skipped,
+                        "sse subscriber lagged: events were dropped"
+                    );
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }

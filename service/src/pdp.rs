@@ -96,7 +96,15 @@ impl AuthZenPdp {
     pub fn new(url: url::Url) -> Self {
         Self {
             url,
-            client: reqwest::Client::new(),
+            // D5 (deployability): the PDP sits on the request hot path
+            // (the credential issue, the session create) — a hung PDP
+            // hangs the wallet request forever without a deadline.
+            // Five seconds is the trust decision's budget.
+            client: reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(2))
+                .timeout(std::time::Duration::from_secs(5))
+                .build()
+                .expect("pdp client build"),
         }
     }
 

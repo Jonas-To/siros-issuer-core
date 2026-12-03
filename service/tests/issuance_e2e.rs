@@ -530,6 +530,16 @@ async fn spawn_service_with_config(
         // D17: the session TTL knobs, wired through the test config.
         session_default_ttl_seconds: config.session.default_ttl_seconds as i64,
         session_max_ttl_seconds: config.session.max_ttl_seconds as i64,
+        // D6/D7: the test posture — unlimited concurrency, the
+        // explicit 2 MiB body default.
+        concurrency: std::sync::Arc::new(siros_issuer_service::concurrency::ConcurrencyGauge::new(
+            0,
+        )),
+        max_body_bytes: config.service.max_body_bytes,
+        // D8/D13: the harness beats (intervals 0 — the harness runs no
+        // background loops) and the no-op-meter metrics.
+        task_beats: std::sync::Arc::new(siros_issuer_service::api::TaskBeats::default()),
+        metrics: std::sync::Arc::new(siros_issuer_service::metrics::RequestMetrics::new()),
         rulebooks: config.zk.rulebooks.clone(),
         circuit_manifest,
         rate_limit: config.rate_limit.clone(),
@@ -5955,6 +5965,184 @@ async fn a_status_service_outage_names_its_class() {
         body["error"], "temporarily_unavailable",
         "the code names the class, per #9: {body}"
     );
+}
+
+/// D5 (deployability): a hung PDP cannot hang the wallet request — the
+/// outbound client carries a deadline (connect 2s, total 5s) and the
+/// failure names its class (PDP_UNAVAILABLE → 503). Before the
+/// deadline, a hung trust decision hung every session create forever.
+#[tokio::test]
+async fn a_hung_pdp_cannot_hang_the_request() {
+    use tokio::io::AsyncReadExt;
+
+    // A PDP that accepts the TCP connection and never answers.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pdp_port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = match listener.accept().await {
+                Ok(pair) => pair,
+                Err(_) => return,
+            };
+            // Hold the connection open: read forever, answer nothing —
+            // the client's deadline is the only way out.
+            tokio::spawn(async move {
+                let mut sink = [0u8; 1024];
+                loop {
+                    if socket.read(&mut sink).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let (signer, private) = test_signer();
+    let public = siros_issuer_core::signer::Signer::public_jwk(&signer).unwrap();
+    let service = spawn_service_with_config(
+        fixture_config(),
+        Arc::new(siros_issuer_service::pdp::AuthZenPdp::new(
+            Url::parse(&format!("http://127.0.0.1:{pdp_port}/")).unwrap(),
+        )),
+        x_allocator(),
+        Arc::new(signer),
+        public.clone(),
+        signer_cert_chain(&private),
+        false,
+        None,
+        siros_issuer_service::config::PreAuthorizedClientAuth::Required,
+        None,
+        None,
+        suite_client_registry(),
+        None,
+    )
+    .await;
+    let service = TestService {
+        base: service.base,
+        signer: siros_issuer_core::signer::JwkSigner::new(private).unwrap(),
+    };
+
+    let started = std::time::Instant::now();
+    let response = reqwest::Client::new()
+        .post(format!("{}/api/v1/issuance/sessions", service.base))
+        .header("Authorization", format!("Bearer {}", client_assertion(&ec_key(), &Url::parse(ISSUER_BASE).unwrap())))
+        .json(&json!({"credential": "urn:eudi:pid:1", "subject": {"given_name": "A", "family_name": "B"}}))
+        .send()
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(
+        response.status(),
+        reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        "the hung PDP names its class"
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_secs(2)
+            && elapsed < std::time::Duration::from_secs(10),
+        "the deadline bounded the hung request (not an instant refusal): {elapsed:?}"
+    );
+}
+
+/// D6 (deployability): the explicit body limit — axum's own 2 MiB
+/// default, now a documented, configurable operator choice. A payload
+/// past it is refused before any handler runs.
+#[tokio::test]
+async fn the_body_limit_is_explicit() {
+    let (signer, private) = test_signer();
+    let public = siros_issuer_core::signer::Signer::public_jwk(&signer).unwrap();
+    let service = spawn_service_full(
+        Arc::new(PermitPdp),
+        x_allocator(),
+        Arc::new(signer),
+        public,
+        signer_cert_chain(&private),
+        false,
+        None,
+        siros_issuer_service::config::PreAuthorizedClientAuth::Required,
+        None,
+        None,
+        suite_client_registry(),
+    )
+    .await;
+    let service = TestService {
+        base: service.base,
+        signer: siros_issuer_core::signer::JwkSigner::new(private).unwrap(),
+    };
+
+    let oversized = "x".repeat(3 * 1024 * 1024);
+    let response = reqwest::Client::new()
+        .post(format!("{}/api/v1/issuance/sessions", service.base))
+        .header(
+            "Authorization",
+            format!(
+                "Bearer {}",
+                client_assertion(&ec_key(), &Url::parse(ISSUER_BASE).unwrap())
+            ),
+        )
+        .json(&json!({"credential": "urn:eudi:pid:1", "subject": {"family_name": oversized}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        reqwest::StatusCode::PAYLOAD_TOO_LARGE,
+        "the explicit 2 MiB limit answers before any handler runs"
+    );
+}
+
+/// D15 (deployability): the readiness probe — the dependencies, not
+/// just the catalog. The reference store answers ok; the beats are
+/// fresh (the harness runs no loops, and interval 0 is never stale);
+/// the catalog reports its credentials.
+#[tokio::test]
+async fn the_readiness_probe_reports_the_dependencies() {
+    let (signer, private) = test_signer();
+    let public = siros_issuer_core::signer::Signer::public_jwk(&signer).unwrap();
+    let service = spawn_service_full(
+        Arc::new(PermitPdp),
+        x_allocator(),
+        Arc::new(signer),
+        public,
+        signer_cert_chain(&private),
+        false,
+        None,
+        siros_issuer_service::config::PreAuthorizedClientAuth::Required,
+        None,
+        None,
+        suite_client_registry(),
+    )
+    .await;
+    let service = TestService {
+        base: service.base,
+        signer: siros_issuer_core::signer::JwkSigner::new(private).unwrap(),
+    };
+
+    let response = reqwest::Client::new()
+        .get(format!("{}/readyz", service.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["status"], "ready");
+    assert_eq!(body["checks"]["session_store"], "ok");
+    assert_eq!(body["checks"]["catalog"]["stale"], false);
+    assert!(
+        body["checks"]["catalog"]["credentials"].as_u64().unwrap() > 0,
+        "the catalog reports its credentials: {body}"
+    );
+
+    // And the health surface reports the task-beat freshness too (D8).
+    let health: Value = reqwest::Client::new()
+        .get(format!("{}/healthz", service.base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["tasks_stale"], false);
 }
 
 /// SD-JWT VC type metadata `sd: "never"`: the claim rides the signed

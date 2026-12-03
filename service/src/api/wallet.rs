@@ -303,12 +303,51 @@ pub async fn health(State(state): State<AppState>) -> Json<Value> {
         .read()
         .map(|error| error.clone())
         .unwrap_or_else(|_| Some("refresh status unreadable".to_owned()));
+    // D8: a dead refresh loop is visible — the beat goes stale even
+    // while last_error stays None (the loop died, not the registry).
+    let now = crate::status::now_unix();
+    let tasks_stale = state.task_beats.stale(now);
     Json(json!({
-        "status": if last_error.is_none() { "ok" } else { "degraded" },
+        "status": if last_error.is_none() && !tasks_stale { "ok" } else { "degraded" },
         "catalog_credentials": catalog.credentials.len(),
         "catalog_last_refresh_unix": last_ok,
         "catalog_last_error": last_error,
+        "tasks_stale": tasks_stale,
     }))
+}
+
+/// `GET /readyz` (D15, deployability): the readiness probe healthz
+/// never was — the dependencies, not just the catalog. Liveness stays
+/// `/healthz`'s job (the catalog + task beats); readiness answers:
+/// can this instance take work? The store is probed for real; the
+/// PDP and the status service are NOT (a probe must not spend a
+/// trust decision or allocate a status index) — they report as
+/// configured, their failures surface through the request paths'
+/// own classes.
+pub async fn readyz(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
+    let now = crate::status::now_unix();
+    let catalog = state.catalog_snapshot();
+    let tasks_stale = state.task_beats.stale(now);
+    let store_ok = state.sessions.ping().await.is_ok();
+    let ready = !tasks_stale && store_ok;
+    let status = if ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        status,
+        Json(json!({
+            "status": if ready { "ready" } else { "not_ready" },
+            "checks": {
+                "catalog": {
+                    "credentials": catalog.credentials.len(),
+                    "stale": tasks_stale,
+                },
+                "session_store": if store_ok { "ok" } else { "failed" },
+            },
+        })),
+    )
 }
 
 /// `GET /credential-offer/{uuid}`: the credential offer object (ID1 §4.1)

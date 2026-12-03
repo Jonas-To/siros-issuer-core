@@ -1,9 +1,11 @@
-//! Sealed subject-data vault (design §6.3). AES-256-GCM with a per-process
-//! key: claims arrive over the authenticated S2S channel and are sealed
+//! Sealed subject-data vault (design §6.3). AES-256-GCM over a key that
+//! is per-process random by default, or PERSISTED from a file when the
+//! deployment runs more than one replica (D2, deployability): a
+//! per-process key meant a session sealed on replica A failed to unseal
+//! on replica B, and every restart invalidated all pending sessions.
+//! Claims arrive over the authenticated S2S channel and are sealed
 //! before touching storage, deleted on final states, purge on `DELETE`,
-//! and never logged. A restart loses only *pending* sealed sessions — an
-//! acceptable dev/one-process posture for P1; MongoDB + a persisted key
-//! follows with the production store (design §16.1 D1).
+//! and never logged.
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::Aes256Gcm;
@@ -20,6 +22,28 @@ impl Vault {
         let mut key = [0u8; 32];
         getrandom::fill(&mut key)
             .map_err(|e| Error::new(code::TRANSPORT, format!("OS randomness: {e}")))?;
+        Ok(Self {
+            cipher: Aes256Gcm::new_from_slice(&key)
+                .map_err(|_| Error::new(code::TRANSPORT, "vault key"))?,
+        })
+    }
+
+    /// D2 (deployability): a persisted key — the multi-replica posture.
+    /// The file must hold exactly 32 bytes (an AES-256 key); anything
+    /// else is a configuration error, never a silent fallback to a
+    /// wrong-size key. The operator owns the file's secrecy (0600
+    /// recommended, a secret manager in production).
+    pub fn from_file(path: &std::path::Path) -> Result<Self> {
+        let bytes = std::fs::read(path)
+            .map_err(|e| Error::configuration(format!("vault key file {}: {e}", path.display())))?;
+        let len = bytes.len();
+        let key: [u8; 32] = bytes.try_into().map_err(|_| {
+            Error::configuration(format!(
+                "vault key file {} holds {} bytes; an AES-256 key is exactly 32",
+                path.display(),
+                len
+            ))
+        })?;
         Ok(Self {
             cipher: Aes256Gcm::new_from_slice(&key)
                 .map_err(|_| Error::new(code::TRANSPORT, "vault key"))?,

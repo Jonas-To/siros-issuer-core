@@ -71,7 +71,14 @@ impl SirosStatusClient {
         issuer_id: String,
     ) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            // D5 (deployability): the status service is on the issuance
+            // hot path (an allocation per credential) — a hung service
+            // hangs every issuance forever without a deadline.
+            client: reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(2))
+                .timeout(std::time::Duration::from_secs(5))
+                .build()
+                .expect("status client build"),
             as_url,
             ingestion_base,
             signer,

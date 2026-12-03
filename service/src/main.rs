@@ -304,9 +304,42 @@ async fn run(config_path: &str) -> siros_issuer_core::Result<()> {
         authorization_servers,
         refresh: Arc::new(RefreshStatus::default()),
         sessions: sessions_dyn,
-        dpop: Arc::new(siros_issuer_service::dpop::DpopValidator::new(60)),
+        dpop: {
+            // D10: the shared replay store when the deployment runs
+            // Mongo — a captured proof must fail against EVERY replica,
+            // not just the one that saw it first.
+            #[cfg(feature = "mongo")]
+            let dpop = match &config.storage.mongodb {
+                Some(mongo) => {
+                    let client = mongodb::Client::with_uri_str(&mongo.uri)
+                        .await
+                        .map_err(|e| {
+                            siros_issuer_core::Error::configuration(format!(
+                                "storage.mongodb.uri (dpop): {e}"
+                            ))
+                        })?;
+                    Arc::new(siros_issuer_service::dpop::DpopValidator::with_backend(
+                        60,
+                        std::sync::Arc::new(
+                            siros_issuer_service::mongo_dpop::MongoReplayStore::connect(
+                                &client,
+                                &mongo.database,
+                            )
+                            .await?,
+                        ),
+                    ))
+                }
+                None => Arc::new(siros_issuer_service::dpop::DpopValidator::new(60)),
+            };
+            #[cfg(not(feature = "mongo"))]
+            let dpop = Arc::new(siros_issuer_service::dpop::DpopValidator::new(60));
+            dpop
+        },
         public_nonces: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
-        public_nonce_slots: 8,
+        // D11: the configured ring size (previously a hardcoded 8 —
+        // nine concurrent minters evicted the first wallet's nonce
+        // mid-proof).
+        public_nonce_slots: config.session.public_nonce_slots,
         login_url: config
             .authorization
             .login_url
@@ -332,13 +365,40 @@ async fn run(config_path: &str) -> siros_issuer_core::Result<()> {
         attestation: attestation_policy.clone(),
         wallet_attestation,
         signer: signer_dyn.clone(),
-        vault: Arc::new(vault::Vault::new()?),
+        vault: Arc::new(match &config.session.vault_key_path {
+            Some(path) => vault::Vault::from_file(path)?,
+            None => vault::Vault::new()?,
+        }),
         pdp,
         allocator,
         events_tx,
         credential_validity_seconds: config.issuance.credential_validity_seconds,
         session_default_ttl_seconds: config.session.default_ttl_seconds as i64,
         session_max_ttl_seconds: config.session.max_ttl_seconds as i64,
+        concurrency: std::sync::Arc::new(siros_issuer_service::concurrency::ConcurrencyGauge::new(
+            config.service.max_concurrency,
+        )),
+        max_body_bytes: config.service.max_body_bytes,
+        // D8: the tasks' heartbeats (both set to now at startup; the
+        // loops take over). D13: the request metrics instruments.
+        task_beats: {
+            let now = status::now_unix();
+            std::sync::Arc::new(api::TaskBeats {
+                refresh: std::sync::atomic::AtomicI64::new(now),
+                sweep: std::sync::atomic::AtomicI64::new(now),
+                refresh_interval_seconds: if config.catalog.refresh_seconds > 0 {
+                    config.catalog.refresh_seconds as i64
+                } else {
+                    0
+                },
+                sweep_interval_seconds: if config.session.sweep_interval_seconds > 0 {
+                    config.session.sweep_interval_seconds as i64
+                } else {
+                    0
+                },
+            })
+        },
+        metrics: std::sync::Arc::new(siros_issuer_service::metrics::RequestMetrics::new()),
         access_token_ttl_seconds: config.issuance.access_token_ttl_seconds,
         c_nonce_ttl_seconds: config.issuance.c_nonce_ttl_seconds,
         rulebooks: config.zk.rulebooks.clone(),
@@ -359,12 +419,23 @@ async fn run(config_path: &str) -> siros_issuer_core::Result<()> {
     mark_refresh_ok(&state.refresh);
 
     if config.catalog.refresh_seconds > 0 {
-        tokio::spawn(refresh_loop(
-            source,
-            state.catalog.clone(),
-            state.refresh.clone(),
-            Duration::from_secs(config.catalog.refresh_seconds),
-        ));
+        // D8: supervised — a panicked refresh loop used to freeze the
+        // catalog silently (healthz "ok", last_error None, forever).
+        // The supervisor joins, logs, and restarts; the beat carries
+        // the tick so health can see death.
+        let beats = state.task_beats.clone();
+        let catalog = state.catalog.clone();
+        let refresh = state.refresh.clone();
+        let interval = Duration::from_secs(config.catalog.refresh_seconds);
+        tokio::spawn(supervise("catalog-refresh", move || {
+            refresh_loop(
+                source.clone(),
+                catalog.clone(),
+                refresh.clone(),
+                beats.clone(),
+                interval,
+            )
+        }));
     }
 
     // The retention sweeper (design §6.3): every pass expires
@@ -374,41 +445,51 @@ async fn run(config_path: &str) -> siros_issuer_core::Result<()> {
     // backstop for unnotified finals), and hard-deletes records final
     // past `retention_after_final_seconds`. 0 disables the loop.
     if config.session.sweep_interval_seconds > 0 {
+        // D8: supervised, with the beat, like the refresh loop.
         let sessions = state.sessions.clone();
         let events_tx = state.events_tx.clone();
+        let beats = state.task_beats.clone();
         let retention = config.session.retention_after_final_seconds as i64;
         let interval = Duration::from_secs(config.session.sweep_interval_seconds);
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(interval);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                ticker.tick().await;
-                let now = status::now_unix();
-                match sessions.sweep(now, retention).await {
-                    Ok(report) => {
-                        for id in &report.expired_ids {
-                            let _ = events_tx.send(api::SessionEventMessage {
-                                session_id: id.clone(),
-                                state: "expired",
-                                unix: now,
-                            });
+        tokio::spawn(supervise("retention-sweeper", move || {
+            let sessions = sessions.clone();
+            let events_tx = events_tx.clone();
+            let beats = beats.clone();
+            async move {
+                let mut ticker = tokio::time::interval(interval);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    ticker.tick().await;
+                    beats.sweep.store(status::now_unix(), Ordering::Relaxed);
+                    let now = status::now_unix();
+                    match sessions.sweep(now, retention).await {
+                        Ok(report) => {
+                            for id in &report.expired_ids {
+                                let _ = events_tx.send(api::SessionEventMessage {
+                                    session_id: id.clone(),
+                                    state: "expired",
+                                    unix: now,
+                                });
+                            }
+                            if report.purged > 0
+                                || report.deleted > 0
+                                || !report.expired_ids.is_empty()
+                            {
+                                tracing::debug!(
+                                    expired = report.expired_ids.len(),
+                                    purged = report.purged,
+                                    deleted = report.deleted,
+                                    "retention sweep"
+                                );
+                            }
                         }
-                        if report.purged > 0 || report.deleted > 0 || !report.expired_ids.is_empty()
-                        {
-                            tracing::debug!(
-                                expired = report.expired_ids.len(),
-                                purged = report.purged,
-                                deleted = report.deleted,
-                                "retention sweep"
-                            );
+                        Err(e) => {
+                            tracing::error!("retention sweep failed: {e}");
                         }
-                    }
-                    Err(e) => {
-                        tracing::error!("retention sweep failed: {e}");
                     }
                 }
             }
-        });
+        }));
     }
 
     let bind = config.service.bind.clone();
@@ -434,17 +515,44 @@ async fn run(config_path: &str) -> siros_issuer_core::Result<()> {
 
 /// Keep the last good catalog on refresh failure (design §8.1): a broken
 /// registry never empties the working metadata, and health reports it.
+/// D8 (deployability): the background-task supervisor. A task that
+/// panics used to die silently — a dead refresh loop froze the catalog
+/// with `/healthz` "ok" (last_error stays None when the loop is DEAD,
+/// not when the registry errs). The supervisor joins, logs, restarts;
+/// the per-task heartbeat carries the tick to health.
+async fn supervise<F, Fut>(name: &'static str, mut body: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    loop {
+        let handle = tokio::spawn(body());
+        if handle.await.is_err() {
+            tracing::error!(task = name, "background task panicked; restarting");
+            // A brief backoff so a deterministically-panicking task
+            // does not become a fork bomb.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+}
+
 async fn refresh_loop(
     source: fetch::CatalogSource,
     catalog: Arc<RwLock<Arc<Catalog>>>,
     refresh: Arc<RefreshStatus>,
+    beats: Arc<api::TaskBeats>,
     interval: Duration,
 ) {
     loop {
         tokio::time::sleep(interval).await;
+        beats.refresh.store(status::now_unix(), Ordering::Relaxed);
         match fetch::load_catalog(&source).await {
             Ok(next) => {
-                *catalog.write().expect("catalog lock poisoned") = Arc::new(next);
+                // D9: recover from poisoning — the swap payload is a
+                // valid snapshot whichever side a panicking writer left.
+                *catalog
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(next);
                 mark_refresh_ok(&refresh);
             }
             Err(error) => {

@@ -223,6 +223,23 @@ way a real wallet does. Its README maps the scenarios to the findings:
 - the **two-replica probe** (compose) demonstrates D2/D10/D11 empirically: the same
   session succeeds on one replica and fails on the other.
 
+## Disposition (the fix line)
+
+The findings landed as a three-PR cascade (all stacked on main after the
+v0.4.0 line): the honesty batch (D4, D16, D17, D19, and **D22** — a further
+window-keying defect the D4 test itself exposed: the rate window was keyed
+by the raw request path, so the offer budget keyed per offer-uuid, never
+firing across offers and instead throttling the same wallet's legitimate
+re-fetches); the availability batch (D5, D6, D7, D9, D21); the
+observability + multi-replica batch (D8, D13, D14, D15, D20, D1, D2, D10,
+D11, D18). **20 of 21 findings fixed.** D12 (the `tx_code` per-code failure
+counter) is deferred to its own PR — it needs a session-record shape change.
+
+The one honest deviation inside D18: the driver's Update/InsertOne actions
+expose no `max_time` at all (mongodb 3.9's own surface), so the uniform
+server-side bound applies to the find family; the writes carry the
+driver-default stream bound — documented in the code, not silently claimed.
+
 ## Recommended order
 
 1. **D4** (one-line wiring; turns rate limiting from a foot-gun into a feature) and

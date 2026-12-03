@@ -10,7 +10,7 @@ COPY src ./src
 COPY tests ./tests
 COPY testdata ./testdata
 COPY service ./service
-RUN cargo build --release --locked -p siros-issuer-service
+RUN cargo build --release --locked -p siros-issuer-service --features mongo
 
 FROM debian:trixie-slim
 RUN apt-get update \

@@ -15,6 +15,13 @@ url = "https://issuer.example.org"
 
 [service]
 bind = "127.0.0.1:8080"
+# D7 (deployability): the in-flight ceiling — over it, the issuer
+# answers 503 temporarily_unavailable instead of queueing work it
+# cannot finish. 0 = unlimited (the default).
+# max_concurrency = 512
+# D6 (deployability): the request body limit in bytes (the explicit
+# form of the 2 MiB default).
+# max_body_bytes = 2097152
 
 # ── Signing key (P1: required for issuance) ─────────────────────────────
 # JWK JSON. Absent: an ephemeral dev key is generated per process
@@ -135,6 +142,19 @@ retention_after_final_seconds = 86400
 # The retention sweeper's period (§6.3); 0 disables the loop (expiry then
 # happens lazily at access).
 sweep_interval_seconds = 60
+# D2 (deployability): the sealed-subject vault's persisted key — a
+# 32-byte file. Absent: a per-process random key (single-replica only;
+# a restart loses pending sealed sessions, a second replica cannot
+# unseal what the first sealed). Set it for any multi-replica
+# deployment; the operator owns the file's secrecy (0600, or a secret
+# manager in production).
+# vault_key_path = "/run/secrets/issuer-vault-key"
+# D11 (deployability): the public-nonce ring size — how many live
+# nonces the issuer remembers for proof verification. The default 8
+# let nine concurrent minters evict the first wallet's nonce
+# mid-proof; size it for the real mint concurrency (staleness is
+# bounded by issuance.c_nonce_ttl_seconds).
+# public_nonce_slots = 64
 
 # ── Storage backend (design §6.4) ─────────────────────────────────────────
 # Default: the in-memory store (tests, single-process dev — restart

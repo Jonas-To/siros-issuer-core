@@ -15,6 +15,7 @@ use std::path::PathBuf;
 /// refusal, not an unbounded loop.
 const MAX_PAGES: usize = 64;
 
+#[derive(Clone)]
 pub enum CatalogSource {
     /// Live registry: mirrors tried in order, first answer wins.
     Http {
@@ -41,8 +42,12 @@ impl CatalogSource {
             })
             .collect::<Result<Vec<_>>>()?;
         // Redirect cap: a registry that bounces is a misconfiguration.
+        // D5 (deployability): explicit timeouts — a hung mirror stalls
+        // the refresh (and, at startup, the boot) forever without them.
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::limited(3))
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(30))
             .build()
             .map_err(|e| Error::configuration(format!("catalog HTTP client: {e}")))?;
         Ok(CatalogSource::Http { client, mirrors })

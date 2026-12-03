@@ -73,39 +73,62 @@ pub fn init(cfg: &TelemetryCfg) -> Result<Telemetry> {
         .or_else(|_| EnvFilter::try_new("info"))
         .map_err(|e| Error::configuration(format!("RUST_LOG: {e}")))?;
 
-    // The OTLP arm: the feature-gated exporter.
+    // The OTLP arm: the feature-gated exporter. D14 (deployability):
+    // the exporter build is fallible-soft in fact, not just in this
+    // module's contract — the `?` here was fatal, contradicting "telemetry
+    // must never kill the service" (the finding's own evidence). A
+    // failed exporter init logs and serves with logs only.
     #[cfg(feature = "otlp")]
-    {
-        if let Some(endpoint) = &cfg.otlp_endpoint {
-            use opentelemetry_otlp::WithExportConfig as _;
-            let exporter = opentelemetry_otlp::SpanExporter::builder()
-                .with_tonic()
-                .with_endpoint(endpoint)
-                .build()
-                .map_err(|e| Error::configuration(format!("otlp exporter: {e}")))?;
-            let resource = opentelemetry_sdk::Resource::builder()
-                .with_service_name(
-                    cfg.service_name
-                        .clone()
-                        .unwrap_or_else(|| "siros-issuer-service".to_owned()),
-                )
-                .build();
-            let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
-                .with_batch_exporter(exporter)
-                .with_resource(resource)
-                .build();
-            let otel_layer = tracing_opentelemetry::layer().with_tracer(
-                opentelemetry::trace::TracerProvider::tracer(&provider, "siros-issuer"),
-            );
-            tracing_subscriber::registry()
-                .with(filter)
-                .with(otel_layer)
-                .with(tracing_subscriber::fmt::layer())
-                .init();
-            return Ok(Telemetry {
-                _guard: Some(GuardInner::Otlp(otlp::Guard { provider })),
-            });
-        }
+    if let Some(endpoint) = &cfg.otlp_endpoint {
+        use opentelemetry_otlp::WithExportConfig as _;
+        let exporter = match opentelemetry_otlp::SpanExporter::builder()
+            .with_tonic()
+            .with_endpoint(endpoint)
+            .build()
+        {
+            Ok(exporter) => exporter,
+            Err(e) => {
+                eprintln!(
+                    "siros-issuer-service: OTLP exporter init failed ({e}); serving with logs only"
+                );
+                tracing_subscriber::registry()
+                    .with(filter)
+                    .with(tracing_subscriber::fmt::layer())
+                    .init();
+                return Ok(Telemetry {
+                    _guard: Some(GuardInner::LogsOnly),
+                });
+            }
+        };
+        let resource = opentelemetry_sdk::Resource::builder()
+            .with_service_name(
+                cfg.service_name
+                    .clone()
+                    .unwrap_or_else(|| "siros-issuer-service".to_owned()),
+            )
+            .build();
+        let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+            .with_batch_exporter(exporter)
+            .with_resource(resource.clone())
+            .build();
+        // D13 (deployability): the meter rides the same spine — the
+        // request metrics middleware's instruments are real with the
+        // exporter, no-ops without it.
+        let meter_provider = opentelemetry_sdk::metrics::SdkMeterProvider::builder()
+            .with_resource(resource)
+            .build();
+        let _ = opentelemetry::global::set_meter_provider(meter_provider);
+        let otel_layer = tracing_opentelemetry::layer().with_tracer(
+            opentelemetry::trace::TracerProvider::tracer(&provider, "siros-issuer"),
+        );
+        tracing_subscriber::registry()
+            .with(filter)
+            .with(otel_layer)
+            .with(tracing_subscriber::fmt::layer())
+            .init();
+        return Ok(Telemetry {
+            _guard: Some(GuardInner::Otlp(otlp::Guard { provider })),
+        });
     }
 
     // The endpoint is configured but the feature is off: refuse —

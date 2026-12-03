@@ -32,6 +32,12 @@ use siros_issuer_core::{Error, Result};
 use crate::store::{AuthCodeBinding, ModeBState, SessionRecord, SessionStore, SweepReport};
 
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(5);
+// D18 (deployability): the server-side bound applies to every action
+// the driver lets it apply — the find family (find_one,
+// find_one_and_update). The driver's Update/InsertOne actions expose
+// NO max_time (its own surface, mongodb 3.9: no such builder method);
+// those ops carry the driver-default stream bound instead — noted
+// here rather than silently claimed as bounded.
 const RETENTION_INDEX: &str = "retain_at_ttl";
 
 /// The stored session document: the record (nested — dotted update
@@ -355,6 +361,16 @@ fn record_of(doc: &Document) -> Result<SessionRecord> {
 
 #[async_trait::async_trait]
 impl SessionStore for MongoStore {
+    async fn ping(&self) -> Result<()> {
+        // D15: the real readiness probe — a driver-level ping on
+        // admin (the canonical form), no session touched.
+        self.client
+            .database("admin")
+            .run_command(bson::doc! { "ping": 1 })
+            .await
+            .map_err(|e| siros_issuer_core::Error::transport(format!("mongo ping: {e}")))?;
+        Ok(())
+    }
     async fn insert(&self, record: SessionRecord) -> Result<()> {
         let now = crate::status::now_unix();
         // `_id` is the session id: a duplicate insert is a driver
@@ -424,6 +440,7 @@ impl SessionStore for MongoStore {
                 "pre_authorized_code_hash": &code_hash,
                 "record.expires_at_unix": { "$gt": now },
             })
+            .max_time(OPERATION_TIMEOUT)
             .await
             .map_err(mongo_error)?
             .map(|d| record_of(&d))
@@ -448,6 +465,7 @@ impl SessionStore for MongoStore {
             .sessions
             .find_one_and_update(filter, update)
             .with_options(options)
+            .max_time(OPERATION_TIMEOUT)
             .await
             .map_err(mongo_error)?
             .ok_or_else(|| Error::invalid_input("pre-authorized code already redeemed"))?;
@@ -467,6 +485,7 @@ impl SessionStore for MongoStore {
         let record = self
             .sessions
             .find_one(doc! { "record.offer_uuid": offer_uuid })
+            .max_time(OPERATION_TIMEOUT)
             .await
             .map_err(mongo_error)?
             .map(|d| record_of(&d))
@@ -519,6 +538,7 @@ impl SessionStore for MongoStore {
         let record = self
             .sessions
             .find_one(doc! { "auth_code_hash": &code_hash })
+            .max_time(OPERATION_TIMEOUT)
             .await
             .map_err(mongo_error)?
             .map(|d| record_of(&d))
@@ -557,6 +577,7 @@ impl SessionStore for MongoStore {
             .sessions
             .find_one_and_update(filter, update)
             .with_options(options)
+            .max_time(OPERATION_TIMEOUT)
             .await
             .map_err(mongo_error)?
             .ok_or_else(|| Error::invalid_input("authorization code already redeemed"))?;
@@ -608,6 +629,7 @@ impl SessionStore for MongoStore {
                 "binding": true,
                 "expires_unix": { "$gt": now },
             })
+            .max_time(OPERATION_TIMEOUT)
             .await
             .ok()??;
         let id = binding.get_str("session_id").ok()?.to_owned();
@@ -691,6 +713,7 @@ impl SessionStore for MongoStore {
                     "record.refresh_token_expires_unix": new_expires_unix,
                 }},
             )
+            .max_time(OPERATION_TIMEOUT)
             .await
             .map_err(mongo_error)?
             .ok_or_else(|| Error::invalid_input("refresh token already used or unknown"))?;

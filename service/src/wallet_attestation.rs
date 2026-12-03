@@ -365,13 +365,25 @@ struct AttestationIdentity {
 /// JWKS resolution at the issuer (vc `JWKSKeyResolver`, scoped to the WIA
 /// path): `{iss}/.well-known/jwks.json` → the `kid` match. Bounded fetch
 /// (30s), https-only.
+/// The per-issuer JWKS cache entry: the fetched keys and the fetch
+/// time. D21 (deployability): every `kid` lookup used to re-fetch
+/// `{iss}/.well-known/jwks.json` — a per-token outbound fetch, and a
+/// third party's availability inside the token path. A five-minute
+/// TTL bounds it; key rotation at that cadence or slower is the
+/// ecosystem's own norm.
 struct JwksResolver {
     http: reqwest::Client,
+    cache: std::sync::Mutex<std::collections::HashMap<String, (i64, Vec<jose_rs::jwk::Jwk>)>>,
 }
+
+const JWKS_CACHE_TTL_SECONDS: i64 = 300;
 
 impl JwksResolver {
     fn new(http: reqwest::Client) -> Self {
-        Self { http }
+        Self {
+            http,
+            cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
     }
 
     async fn resolve(&self, iss: &str, kid: &str) -> Result<jose_rs::jwk::Jwk> {
@@ -388,6 +400,20 @@ impl JwksResolver {
         let jwks_url = base
             .join(".well-known/jwks.json")
             .map_err(|e| Error::new(code::INVALID_INPUT, format!("jwks url: {e}")))?;
+        // D21: the cache first — same issuer, fresh keys, one fetch.
+        {
+            let cache = self
+                .cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((fetched_at, keys)) = cache.get(jwks_url.as_str()) {
+                if crate::status::now_unix().saturating_sub(*fetched_at) < JWKS_CACHE_TTL_SECONDS {
+                    if let Some(jwk) = keys.iter().find(|key| key.kid.as_deref() == Some(kid)) {
+                        return Ok(jwk.clone());
+                    }
+                }
+            }
+        }
         let response = self
             .http
             .get(jwks_url.as_str())
@@ -405,18 +431,29 @@ impl JwksResolver {
             .json()
             .await
             .map_err(|e| Error::new(code::TRANSPORT, format!("jwks parse: {e}")))?;
+        let mut keys = Vec::new();
         for key in jwks["keys"].as_array().cloned().unwrap_or_default() {
-            if key.get("kid").and_then(Value::as_str) == Some(kid) {
-                let jwk: jose_rs::jwk::Jwk = serde_json::from_value(key)
-                    .map_err(|e| Error::new(code::TRANSPORT, format!("jwk: {e}")))?;
-                if jwk.d.is_some() {
-                    return Err(Error::new(
-                        code::TRANSPORT,
-                        "the provider's JWKS carries private material",
-                    ));
-                }
-                return Ok(jwk);
+            let jwk: jose_rs::jwk::Jwk = serde_json::from_value(key)
+                .map_err(|e| Error::new(code::TRANSPORT, format!("jwk: {e}")))?;
+            if jwk.d.is_some() {
+                return Err(Error::new(
+                    code::TRANSPORT,
+                    "the provider's JWKS carries private material",
+                ));
             }
+            keys.push(jwk);
+        }
+        // D21: cache the set — the next resolution of this issuer is a
+        // map read, not an outbound fetch into the token path.
+        self.cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                jwks_url.as_str().to_owned(),
+                (crate::status::now_unix(), keys.clone()),
+            );
+        if let Some(jwk) = keys.iter().find(|key| key.kid.as_deref() == Some(kid)) {
+            return Ok(jwk.clone());
         }
         Err(Error::new(
             code::TRANSPORT,

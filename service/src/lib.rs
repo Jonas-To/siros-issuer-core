@@ -5,9 +5,13 @@
 pub mod api;
 pub mod auth;
 pub mod client_auth;
+pub mod concurrency;
 pub mod config;
 pub mod dpop;
 pub mod fetch;
+pub mod metrics;
+#[cfg(feature = "mongo")]
+pub mod mongo_dpop;
 #[cfg(feature = "mongo")]
 pub mod mongo_rate;
 #[cfg(feature = "mongo")]
