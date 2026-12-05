@@ -215,9 +215,32 @@ jobs:
         run: |
           # The artifact's nesting is the upload's common-ancestor root;
           # find the plan ZIPs and summary JSONs wherever they landed.
-          mapfile -t files < <(find . -type f \( -name 'conformance-report-*.zip' -o -name 'issuer-core-summary-*.json' \) || true)
+          # Both summary spellings: the conformance repo's issuer spec
+          # now writes <variant>-summary.json (the site's -summary.json
+          # convention); issuer-core-summary-<variant>.json covers a
+          # dispatch pinned to an older conformance-ref.
+          mapfile -t files < <(find . -type f \( -name 'conformance-report-*.zip' -o -name '*-summary.json' -o -name 'issuer-core-summary-*.json' \) || true)
           if [ "${#files[@]}" -eq 0 ]; then
             echo "No exported plan ZIPs or summaries"
             exit 0
+          fi
+          # The release object may lag this job: both fire on the tag push
+          # (this pipeline ~10 min, the Release pipeline on its own) — and
+          # the procedure's "release create immediately after the tag" is a
+          # convention, not a guarantee. A bounded wait for the release to
+          # materialize, then fail loud with the recovery path named. The
+          # re-trigger path (inputs.tag) always finds the release already
+          # on the first poll and uploads at once.
+          waited=0
+          until gh release view "${TARGET_REF}" >/dev/null 2>&1; do
+            if [ "$waited" -ge 90 ]; then
+              echo "::error::The release ${TARGET_REF} never materialized after ${waited} minutes — the Release workflow did not complete. Re-trigger this workflow (workflow_dispatch, tag=${TARGET_REF}) once it does."
+              exit 1
+            fi
+            sleep 60
+            waited=$((waited + 1))
+          done
+          if [ "$waited" -gt 0 ]; then
+            echo "Waited ${waited} minutes for the release to materialize."
           fi
           gh release upload "${TARGET_REF}" "${files[@]}" --clobber
