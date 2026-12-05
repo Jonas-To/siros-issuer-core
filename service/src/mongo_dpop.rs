@@ -8,7 +8,6 @@
 
 use crate::dpop::DpopReplayStore;
 use mongodb::bson::doc;
-use mongodb::IndexModel;
 use siros_issuer_core::{Error, Result};
 
 /// The shared backend: one `dpop_replay` collection.

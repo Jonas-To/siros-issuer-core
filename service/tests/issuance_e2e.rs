@@ -513,13 +513,23 @@ async fn spawn_service_with_config(
             std::collections::BTreeMap::new()
         },
         zk_seeds: Default::default(),
-        request_encryption_key: None,
-        cert_chain_der: cert_chain_der.clone(),
-        metadata_signer,
+        signing: siros_issuer_service::credentials::HotSigning::from_set(
+            siros_issuer_service::credentials::SigningSet {
+                credential: signer.clone(),
+                credential_chain: cert_chain_der.clone(),
+                metadata: metadata_signer,
+                // The harness signs with its own objects; no
+                // `[signing]` paths are recorded, so a reload (never
+                // exercised here) would carry the live set over.
+                request_encryption_jwk: None,
+                request_encryption_key: None,
+                previous_request_encryption_key: None,
+            },
+            &siros_issuer_service::config::SigningCfg::default(),
+        ),
         attestation: Arc::new(siros_issuer_service::client_auth::WildcardRulesPolicy::new(
             Vec::new(),
         )),
-        signer: signer.clone(),
         vault: Arc::new(Vault::new().expect("vault")),
         pdp,
         allocator: allocator.clone(),

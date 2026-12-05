@@ -4,7 +4,7 @@
 //! end (offer → token → credential → notification), and the backend
 //! session API behind client-assertion auth + PDP + status allocation.
 
-use siros_issuer_service::{api, config, fetch, pdp, signers, status, store, vault, zk_load};
+use siros_issuer_service::{api, config, credentials, fetch, pdp, status, store, vault, zk_load};
 
 use api::{AppState, RefreshStatus};
 use config::Config;
@@ -65,29 +65,18 @@ async fn run(config_path: &str) -> siros_issuer_core::Result<()> {
     let (events_tx, _) = tokio::sync::broadcast::channel(64);
 
     // Provider selection is configuration (design §11.1), one rule for
-    // every signing surface; the issuance code cannot tell providers apart.
-    let signers = signers::from_config(&config.signing)?;
-    let signer_dyn = signers.credential;
-    let request_encryption_jwk: Option<serde_json::Value> =
-        match &config.signing.request_encryption_jwk_path {
-            Some(path) => {
-                let text = std::fs::read_to_string(path).map_err(|e| {
-                    siros_issuer_core::Error::configuration(format!("reading {path:?}: {e}"))
-                })?;
-                Some(serde_json::from_str(&text).map_err(|e| {
-                    siros_issuer_core::Error::configuration(format!("parsing {path:?}: {e}"))
-                })?)
-            }
-            None => None,
-        };
-    let request_encryption_key: Option<jose_rs::jwk::Jwk> = match &request_encryption_jwk {
-        Some(value) => Some(serde_json::from_value(value.clone()).map_err(|e| {
-            siros_issuer_core::Error::configuration(format!("request encryption jwk: {e}"))
-        })?),
-        None => None,
-    };
+    // every signing surface; the issuance code cannot tell providers
+    // apart. The hot-reloadable set (issue #61): the boot builds it,
+    // SIGHUP re-validates and swaps it whole — the credential signer and
+    // its chain, the signed-metadata signer, and the request-encryption
+    // key, one consistent generation per snapshot.
+    let (hot_signing, _initial_set) = credentials::HotSigning::boot(&config.signing)?;
     let endpoint_paths = siros_issuer_core::oid4vci::EndpointPaths {
-        request_encryption_jwk,
+        // The published request-encryption jwk lives in the signing set
+        // (the metadata handler injects the set's CURRENT value — its
+        // only reader); the static copy stays empty so no path can read
+        // a stale key.
+        request_encryption_jwk: None,
         issuer_display_name: config.issuer.display_name.clone(),
         // Deferred issuance (§7.6, Final §9): advertised when configured;
         // the credential endpoint then answers pending and
@@ -133,7 +122,10 @@ async fn run(config_path: &str) -> siros_issuer_core::Result<()> {
                     "status_service.ingestion_url: {e}"
                 ))
             })?,
-            signer_dyn.clone(),
+            // The status client's assertions ride the hot credential
+            // signer (issue #61): a reloaded generation signs new
+            // assertions immediately.
+            Arc::new(credentials::CredentialSignerProxy(hot_signing.clone())),
             config.issuer.url.clone(),
         )),
         None => {
@@ -359,12 +351,9 @@ async fn run(config_path: &str) -> siros_issuer_core::Result<()> {
         scopes: config.authorization.scopes.clone(),
         endpoint_paths,
         deferred_interval_seconds: config.issuance.deferred_interval_seconds,
-        request_encryption_key,
-        cert_chain_der: signers.credential_chain,
-        metadata_signer: signers.metadata,
+        signing: hot_signing.clone(),
         attestation: attestation_policy.clone(),
         wallet_attestation,
-        signer: signer_dyn.clone(),
         vault: Arc::new(match &config.session.vault_key_path {
             Some(path) => vault::Vault::from_file(path)?,
             None => vault::Vault::new()?,
@@ -498,6 +487,38 @@ async fn run(config_path: &str) -> siros_issuer_core::Result<()> {
         .await
         .map_err(|e| siros_issuer_core::Error::configuration(format!("binding {bind}: {e}")))?;
     tracing::info!("listening on {bind}");
+
+    // SIGHUP: the signing-set hot-reload (issue #61). The registrar
+    // reissues the issuer's key files and revokes the old ones; the
+    // running service picks the new set up on SIGHUP — re-validated
+    // completely, swapped whole, the previous set staying live on any
+    // refusal (never a half-loaded set). In-flight issuance completes
+    // under the generation it started with: handlers snapshot the set
+    // per request.
+    {
+        let hot = hot_signing.clone();
+        let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+            .map_err(|e| {
+                siros_issuer_core::Error::configuration(format!(
+                    "installing the SIGHUP handler: {e}"
+                ))
+            })?;
+        tokio::spawn(async move {
+            while sighup.recv().await.is_some() {
+                match hot.reload() {
+                    Ok(()) => {
+                        tracing::info!(
+                            "signing set reloaded (the credential/metadata signers, the request-encryption key)"
+                        )
+                    }
+                    Err(e) => {
+                        tracing::warn!("signing reload refused — keeping the previous set: {e}")
+                    }
+                }
+            }
+        });
+    }
+
     // D4 (deployability): the peer address rides the ConnectInfo
     // extension — the rate limiter keys per-client on it. Without this
     // every request keyed "unknown" and each budget was one global

@@ -190,8 +190,11 @@ pub async fn authorization_challenge(
 
     // Signed request object via the embedded verifier-core call; the
     // ephemeral response-encryption key lives inside its Session.
+    // One signing generation (issue #61): the request's key and its
+    // chain come from the same snapshot.
+    let signing = state.signing_snapshot();
     let signer = KrypteringSignerAdapter {
-        inner: state.signer.clone(),
+        inner: signing.credential.clone(),
     };
     let (jar, oid4vp_session) = oid4vp::create_request(
         &RequestConfig {
@@ -207,7 +210,7 @@ pub async fn authorization_challenge(
         },
         &signer,
         siros_issuer_core::signer::JWS_ALG,
-        &state.cert_chain_der,
+        &signing.credential_chain,
         now,
     )
     .map_err(|e| err(Error::new(code::INVALID_INPUT, format!("request: {e}"))))?;

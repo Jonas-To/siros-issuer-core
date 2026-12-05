@@ -192,20 +192,14 @@ pub struct AppState {
     /// configurations only. Empty = none (the conformance profile).
     pub auxiliary_data_plans:
         std::collections::BTreeMap<String, siros_issuer_core::oid4vci::AuxiliaryDataSupported>,
-    /// The request-encryption key (private material, in-memory only) for
-    /// decrypting wallet requests sent as application/jwt.
-    pub request_encryption_key: Option<jose_rs::jwk::Jwk>,
-    /// The issuer's certificate chain (DER, leaf first): the mdoc
-    /// IssuerSigned x5chain. Loaded from signing.cert_chain_path.
-    pub cert_chain_der: Vec<Vec<u8>>,
-    /// The signed-metadata signer and its x5c chain (config
-    /// `signing.metadata_jwk_path` or `signing.metadata_pkcs11`, with
-    /// `signing.metadata_cert_chain_path`). None:
-    /// `signer` and `cert_chain_der` sign the metadata.
-    pub metadata_signer: Option<MetadataSigner>,
-    /// The signing effect interface (design §11.1): in-memory JWK provider
-    /// or PKCS#11 HSM provider — issuance code never touches key material.
-    pub signer: Arc<dyn Signer>,
+    /// The hot-reloadable signing set (issue #61): the credential signer
+    /// and its chain, the signed-metadata signer, and the
+    /// request-encryption key — one consistent generation per snapshot.
+    /// Readers call `signing_snapshot()` once per request, so in-flight
+    /// issuance completes under the set it started with; SIGHUP
+    /// (`service/src/credentials.rs`) validates a fresh set and swaps it
+    /// whole, keeping the previous set on any validation failure.
+    pub signing: Arc<crate::credentials::HotSigning>,
     pub vault: Arc<Vault>,
     pub pdp: Arc<dyn TrustPdp>,
     pub allocator: Arc<dyn StatusAllocator>,
@@ -325,6 +319,15 @@ impl AppState {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    /// One consistent signing generation (issue #61): the credential
+    /// signer, its chain, the metadata signer, and the request-encryption
+    /// key, all from the same swap. In-flight issuance completes under
+    /// the set it started with — hold the snapshot for the operation's
+    /// span, never re-read mid-flow.
+    pub fn signing_snapshot(&self) -> Arc<crate::credentials::SigningSet> {
+        self.signing.snapshot()
     }
 
     /// Apply a state-machine event and broadcast it. Every transition in

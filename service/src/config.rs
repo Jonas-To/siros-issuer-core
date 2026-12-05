@@ -342,7 +342,7 @@ pub struct ZkCircuitsCfg {
     pub static_dir: Option<std::path::PathBuf>,
 }
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct SigningCfg {
     /// Path to the SD-JWT signing key (JWK JSON). Absent: an ephemeral

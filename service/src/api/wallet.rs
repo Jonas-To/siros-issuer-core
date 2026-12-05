@@ -171,11 +171,20 @@ pub async fn credential_issuer_metadata(
     headers: HeaderMap,
 ) -> Response {
     let catalog = state.catalog_snapshot();
+    // One signing generation (issue #61): the published
+    // request-encryption jwk and the signed-metadata signer come from
+    // the same swap — never a metadata document half-old, half-new.
+    let signing = state.signing_snapshot();
+    let mut paths = state.endpoint_paths.clone();
+    // The published credential_request_encryption member is the set's
+    // CURRENT key; the boot leaves the static copy empty (this is its
+    // only reader).
+    paths.request_encryption_jwk = signing.request_encryption_jwk.clone();
     let metadata = siros_issuer_core::oid4vci::metadata_from_catalog(
         &state.issuer_base,
         &catalog,
         state.authorization_servers.clone(),
-        &state.endpoint_paths,
+        &paths,
         &state.auxiliary_data_plans,
         // The deployment's own posture (issue #21): the announced
         // truth, enforced at the endpoint.
@@ -196,9 +205,12 @@ pub async fn credential_issuer_metadata(
                 .any(|media| media.starts_with("application/jwt"))
         });
     if wants_jwt {
-        let (signer, x5c) = match &state.metadata_signer {
+        let (signer, x5c) = match &signing.metadata {
             Some((signer, chain)) => (signer.as_ref(), chain.as_slice()),
-            None => (state.signer.as_ref(), state.cert_chain_der.as_slice()),
+            None => (
+                signing.credential.as_ref(),
+                signing.credential_chain.as_slice(),
+            ),
         };
         let jws = match siros_issuer_core::oid4vci::signed_metadata_jws(
             &metadata,
@@ -276,7 +288,7 @@ pub async fn sd_jwt_vc_issuer_metadata(State(state): State<AppState>) -> (Status
 pub async fn jwks(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
     // The signer interface cannot fail on a healthy key handle; a broken
     // HSM session surfaces as a 503 with the stable code.
-    match state.signer.public_jwk() {
+    match state.signing_snapshot().credential.public_jwk() {
         Ok(mut public) => {
             public.alg = Some(siros_issuer_core::signer::JWS_ALG.to_owned());
             (StatusCode::OK, Json(json!({"keys": [public]})))
@@ -827,12 +839,8 @@ pub async fn batch_credential(
         .unwrap_or("")
         .to_owned();
     let request: CredentialRequest = if content_type.starts_with("application/jwt") {
-        let key = state.request_encryption_key.clone().ok_or_else(|| {
-            err(Error::configuration(
-                "credential_request_encryption is not configured",
-            ))
-        })?;
-        let plaintext = siros_issuer_core::response::decrypt_request(&body, &key).map_err(err)?;
+        let signing = state.signing_snapshot();
+        let plaintext = decrypt_jwt_request(&body, &signing)?;
         serde_json::from_slice(&plaintext)
             .map_err(|e| err(Error::invalid_credential_request(e.to_string())))?
     } else {
@@ -840,6 +848,36 @@ pub async fn batch_credential(
             .map_err(|e| err(Error::invalid_credential_request(e.to_string())))?
     };
     credential_inner(state, headers, request).await
+}
+
+/// Decrypt an application/jwt request body (Final §10): the signing
+/// set's CURRENT request-encryption key, then — for one reload window
+/// (issue #61) — the retained previous one. A wallet that fetched
+/// metadata before the swap encrypts to the old key; its in-flight flow
+/// completes. The next successful reload retires the previous key.
+#[allow(clippy::result_large_err)]
+fn decrypt_jwt_request(
+    body: &str,
+    signing: &std::sync::Arc<crate::credentials::SigningSet>,
+) -> HandlerResult<Vec<u8>> {
+    let refuse_unconfigured = || {
+        err(Error::configuration(
+            "credential_request_encryption is not configured",
+        ))
+    };
+    let key = signing
+        .request_encryption_key
+        .as_ref()
+        .ok_or_else(refuse_unconfigured)?;
+    match siros_issuer_core::response::decrypt_request(body, key) {
+        Ok(plaintext) => Ok(plaintext),
+        Err(first) => match signing.previous_request_encryption_key.as_ref() {
+            Some(previous) => {
+                siros_issuer_core::response::decrypt_request(body, previous).map_err(|_| err(first))
+            }
+            None => Err(err(first)),
+        },
+    }
 }
 
 /// RFC 7638 SHA-256 thumbprint of a JWK — the batch binding-key
@@ -865,12 +903,8 @@ pub async fn credential(
     let request: CredentialRequest = if content_type.starts_with("application/jwt") {
         // Final §10: the request body is a JWE encrypted to our
         // credential_request_encryption key.
-        let key = state.request_encryption_key.clone().ok_or_else(|| {
-            err(Error::configuration(
-                "credential_request_encryption is not configured",
-            ))
-        })?;
-        let plaintext = siros_issuer_core::response::decrypt_request(&body, &key).map_err(err)?;
+        let signing = state.signing_snapshot();
+        let plaintext = decrypt_jwt_request(&body, &signing)?;
         serde_json::from_slice(&plaintext)
             .map_err(|e| err(Error::invalid_credential_request(e.to_string())))?
     } else {
@@ -1471,12 +1505,8 @@ pub async fn deferred_credential(
     let request: DeferredCredentialRequest = if content_type.starts_with("application/jwt") {
         // Final §9.1: the deferred request may be a JWE like the initial
         // Credential Request (§10).
-        let key = state.request_encryption_key.clone().ok_or_else(|| {
-            err(Error::configuration(
-                "credential_request_encryption is not configured",
-            ))
-        })?;
-        let plaintext = siros_issuer_core::response::decrypt_request(&body, &key).map_err(err)?;
+        let signing = state.signing_snapshot();
+        let plaintext = decrypt_jwt_request(&body, &signing)?;
         serde_json::from_slice(&plaintext)
             .map_err(|e| err(Error::invalid_credential_request(e.to_string())))?
     } else {
@@ -1926,6 +1956,10 @@ async fn issue_sdjwt_entry(
         .expect("claims literal is an object")
         .extend(subject_claims);
 
+    // One signing generation (issue #61): the chain riding the JWS
+    // header and the signing key come from the same snapshot — the
+    // credential it signs is whole, never a mixed-set signature.
+    let signing = state.signing_snapshot();
     let spec = IssueSpec {
         claims,
         conceal,
@@ -1938,10 +1972,11 @@ async fn issue_sdjwt_entry(
         // whitelist: the x5c leaf's issuer evidence) resolve the
         // issuer's keys from it. Empty when no signing chain is
         // configured (the StaticKey verification path).
-        x5c_der: state.cert_chain_der.clone(),
+        x5c_der: signing.credential_chain.clone(),
         typ: "dc+sd-jwt",
     };
-    let issued = issue(state.signer.as_ref(), &spec).map_err(|e| credential_err(state, &e))?;
+    let issued =
+        issue(signing.credential.as_ref(), &spec).map_err(|e| credential_err(state, &e))?;
 
     // Record allocation and the Issued transition.
     state
@@ -2120,6 +2155,9 @@ async fn issue_mdoc_entries(
     // The allocated status index rides the response-level credential
     // metadata (the mdoc analogue of the SD-JWT status claim).
     let device_key = cose_key_p256(&device_jwk).map_err(|e| credential_err(state, &e))?;
+    // One signing generation (issue #61): the mdoc's key and its
+    // x5chain come from the same snapshot.
+    let signing = state.signing_snapshot();
     // Batch entries: 3600-aligned validityInfo (see issue_sdjwt_entry —
     // the suite's batch time-claim acceptance); single: 300 bucket.
     let validity = Validity::rounded(
@@ -2129,9 +2167,9 @@ async fn issue_mdoc_entries(
     );
     let issuer_signed = builder
         .build(
-            state.signer.as_ref(),
+            signing.credential.as_ref(),
             &device_key,
-            &state.cert_chain_der,
+            &signing.credential_chain,
             validity,
         )
         .map_err(|e| credential_err(state, &e))?;

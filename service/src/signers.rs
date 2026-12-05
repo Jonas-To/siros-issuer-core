@@ -31,11 +31,15 @@ pub struct Signers {
 /// never at first issuance.
 pub fn from_config(signing: &SigningCfg) -> Result<Signers> {
     let mut tokens = Pkcs11Tokens::default();
-    let credential: Arc<dyn Signer> = match configured(
-        &mut tokens,
-        ("signing.pkcs11", signing.pkcs11.as_ref()),
-        signing.jwk_path.as_deref(),
-    )? {
+    from_config_with_tokens(&mut tokens, signing)
+}
+
+/// The same selection over a REUSED token-session pool — the hot-reload
+/// path's provider (issue #61): a second `C_Login` on the same token
+/// fails, so a reload re-finds the key handles through the sessions the
+/// boot opened instead of re-opening the token.
+pub fn from_config_with_tokens(tokens: &mut Pkcs11Tokens, signing: &SigningCfg) -> Result<Signers> {
+    let credential = match credential_provider(tokens, signing)? {
         Some(signer) => signer,
         None => {
             tracing::warn!(
@@ -51,8 +55,38 @@ pub fn from_config(signing: &SigningCfg) -> Result<Signers> {
         Some(path) => chain("signing.cert_chain_path", path, credential.as_ref())?,
         None => Vec::new(),
     };
-    let metadata = match configured(
-        &mut tokens,
+    let metadata = metadata_provider(tokens, signing)?;
+    Ok(Signers {
+        credential,
+        credential_chain,
+        metadata,
+    })
+}
+
+/// The credential surface's provider, as configured (None when the
+/// config names neither a PKCS#11 provider nor a JWK file) — the boot
+/// applies the ephemeral fallback itself; the hot-reload (issue #61)
+/// carries the live signer over instead: a reload never rotates a key
+/// nobody re-issued.
+pub fn credential_provider(
+    tokens: &mut Pkcs11Tokens,
+    signing: &SigningCfg,
+) -> Result<Option<Arc<dyn Signer>>> {
+    configured(
+        tokens,
+        ("signing.pkcs11", signing.pkcs11.as_ref()),
+        signing.jwk_path.as_deref(),
+    )
+}
+
+/// The metadata surface (signer + its chain), as configured (None when
+/// unconfigured).
+pub fn metadata_provider(
+    tokens: &mut Pkcs11Tokens,
+    signing: &SigningCfg,
+) -> Result<Option<MetadataSigner>> {
+    match configured(
+        tokens,
         ("signing.metadata_pkcs11", signing.metadata_pkcs11.as_ref()),
         signing.metadata_jwk_path.as_deref(),
     )? {
@@ -61,15 +95,10 @@ pub fn from_config(signing: &SigningCfg) -> Result<Signers> {
                 Error::configuration("the metadata key needs signing.metadata_cert_chain_path")
             })?;
             let chain = chain("signing.metadata_cert_chain_path", path, signer.as_ref())?;
-            Some((signer, chain))
+            Ok(Some((signer, chain)))
         }
-        None => None,
-    };
-    Ok(Signers {
-        credential,
-        credential_chain,
-        metadata,
-    })
+        None => Ok(None),
+    }
 }
 
 /// The provider one signing surface configures; None when it configures
@@ -106,7 +135,7 @@ fn jwk_signer(mut jwk: jose_rs::jwk::Jwk) -> Result<JwkSigner> {
 /// must certify the signing key (RFC 7515 §4.1.6, RFC 9360 §2): a relying
 /// party that trusts the key through the chain rejects every signature
 /// otherwise, while the issuer looks healthy.
-fn chain(name: &str, path: &Path, signer: &dyn Signer) -> Result<Vec<Vec<u8>>> {
+pub(crate) fn chain(name: &str, path: &Path, signer: &dyn Signer) -> Result<Vec<Vec<u8>>> {
     let refuse =
         |reason: String| Error::configuration(format!("{name} {}: {reason}", path.display()));
     let text = std::fs::read_to_string(path).map_err(|e| refuse(e.to_string()))?;

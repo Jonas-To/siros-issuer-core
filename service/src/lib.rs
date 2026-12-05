@@ -7,6 +7,7 @@ pub mod auth;
 pub mod client_auth;
 pub mod concurrency;
 pub mod config;
+pub mod credentials;
 pub mod dpop;
 pub mod fetch;
 pub mod metrics;
