@@ -619,11 +619,68 @@ impl Default for SessionCfg {
     }
 }
 
+/// The status-service authentication and token surface (the operator's
+/// directive): the client assertion — a JWK of the right shape signed
+/// with the issuer's signing key — is the CORRECT way and the default;
+/// the knobs make the pieces configurable.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StatusServiceCfg {
     pub as_url: String,
     pub ingestion_url: String,
+    /// A dedicated signing key for the client assertions (a JWK file,
+    /// 0600 deployment-managed): absent = the credential signer — the
+    /// default, and the correct way (the assertion rides the hot
+    /// signing generation: a reloaded key signs new assertions
+    /// immediately).
+    #[serde(default)]
+    pub assertion_jwk_path: Option<std::path::PathBuf>,
+    /// The client-assertion lifetime, seconds. Default 300.
+    #[serde(default = "default_assertion_ttl_seconds")]
+    pub assertion_ttl_seconds: i64,
+    /// The AS's token endpoint path (appended to `as_url`).
+    /// Default "/token" (siros-status-service's
+    /// clientassertion.Verify checks BASE_URL + "/token").
+    #[serde(default = "default_status_token_path")]
+    pub token_path: String,
+    /// A static bearer token (a file, 0600 deployment-managed — the
+    /// mounted-secret discipline): present = the static posture, no
+    /// client-assertion flow; absent = the assertion flow. For status
+    /// services that take a simple token instead of the AS dance.
+    #[serde(default)]
+    pub static_token_path: Option<std::path::PathBuf>,
+}
+
+pub fn default_assertion_ttl_seconds() -> i64 {
+    300
+}
+
+pub fn default_status_token_path() -> String {
+    "/token".to_owned()
+}
+
+impl StatusServiceCfg {
+    /// The startup validation (fail-closed, like every secret-bearing
+    /// knob): the two auth postures are mutually exclusive — a static
+    /// token beside a dedicated assertion key is a configuration that
+    /// can only be a mistake.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        if self.static_token_path.is_some() && self.assertion_jwk_path.is_some() {
+            return Err(
+                "[status_service]: static_token_path and assertion_jwk_path are two \
+                 authentication postures — configure one"
+                    .to_owned(),
+            );
+        }
+        if self.assertion_ttl_seconds < 30 {
+            return Err(
+                "[status_service]: assertion_ttl_seconds must be at least 30 (a token \
+                 that expires before the AS can verify it serves no one)"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Deserialize)]

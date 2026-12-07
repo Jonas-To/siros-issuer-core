@@ -113,21 +113,48 @@ async fn run(config_path: &str) -> siros_issuer_core::Result<()> {
         }
     };
     let allocator: Arc<dyn status::StatusAllocator> = match &config.status_service {
-        Some(status_cfg) => Arc::new(status::SirosStatusClient::new(
-            Url::parse(&status_cfg.as_url).map_err(|e| {
-                siros_issuer_core::Error::configuration(format!("status_service.as_url: {e}"))
-            })?,
-            Url::parse(&status_cfg.ingestion_url).map_err(|e| {
-                siros_issuer_core::Error::configuration(format!(
-                    "status_service.ingestion_url: {e}"
-                ))
-            })?,
-            // The status client's assertions ride the hot credential
-            // signer (issue #61): a reloaded generation signs new
-            // assertions immediately.
-            Arc::new(credentials::CredentialSignerProxy(hot_signing.clone())),
-            config.issuer.url.clone(),
-        )),
+        Some(status_cfg) => {
+            status_cfg.validate().unwrap_or_else(|e| {
+                eprintln!("siros-issuer-service: {e}");
+                std::process::exit(1);
+            });
+            // The assertion signer (the operator's directive): the
+            // credential signer by default — the correct way (the hot
+            // generation signs new assertions immediately); a dedicated
+            // key when the config names one.
+            let assertion_signer: Arc<dyn siros_issuer_core::signer::Signer> = match &status_cfg
+                .assertion_jwk_path
+            {
+                Some(path) => {
+                    let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
+                        eprintln!(
+                            "siros-issuer-service: reading the status assertion key {path:?}: {e}"
+                        );
+                        std::process::exit(1);
+                    });
+                    let jwk: jose_rs::jwk::Jwk = serde_json::from_str(&text).unwrap_or_else(|e| {
+                        eprintln!(
+                            "siros-issuer-service: parsing the status assertion key {path:?}: {e}"
+                        );
+                        std::process::exit(1);
+                    });
+                    Arc::new(
+                        siros_issuer_core::signer::JwkSigner::new(jwk).unwrap_or_else(|e| {
+                            eprintln!(
+                                "siros-issuer-service: the status assertion key {path:?}: {e}"
+                            );
+                            std::process::exit(1);
+                        }),
+                    )
+                }
+                None => Arc::new(credentials::CredentialSignerProxy(hot_signing.clone())),
+            };
+            Arc::new(status::SirosStatusClient::from_config(
+                status_cfg,
+                assertion_signer,
+                config.issuer.url.clone(),
+            )?)
+        }
         None => {
             tracing::warn!(
                 "no status_service configured: issuance fails closed (no revocation handle)"

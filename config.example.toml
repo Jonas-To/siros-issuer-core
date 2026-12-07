@@ -63,9 +63,25 @@ refresh_seconds = 0
 # refresh_seconds = 300
 
 # ── siros-status-service (P1+: allocation & revocation, design §9) ──────
+# The authentication (the operator's directive): the client assertion —
+# a JWK of the right shape signed with the issuer's signing key — is
+# the CORRECT way and the default (the assertions ride the hot signing
+# generation: a reloaded key signs new assertions immediately). The
+# knobs make the pieces configurable; all optional.
 # [status_service]
 # as_url = "https://auth.t.status.siros.org"
 # ingestion_url = "https://api.t.status.siros.org"
+# A dedicated assertion key (a JWK file, 0600 deployment-managed);
+# absent = the credential signer.
+# assertion_jwk_path = "/etc/siros-issuer/status-auth.jwk"
+# The assertion lifetime, seconds (default 300; the floor is 30).
+# assertion_ttl_seconds = 300
+# The AS's token endpoint path (default "/token" — the status
+# service's clientassertion.Verify checks BASE_URL + "/token").
+# token_path = "/token"
+# A static bearer token (a file, 0600) — the alternative posture for
+# services that take one; present = no client-assertion flow.
+# static_token_path = "/etc/siros-issuer/status-token"
 
 # ── go-trust PDP (P1+: AuthZEN, fail-closed, design §11) ────────────────
 # [pdp]
