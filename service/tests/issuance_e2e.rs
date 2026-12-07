@@ -166,6 +166,13 @@ alg = "sha-256"
 path = ["eu.europa.ec.eudi.nym_auth.1", "ssc"]
 encoding = "base64url"
 
+# Issue #68 / vc #850: the wallet sends its psc commitment in the key
+# proofs; the credential carries it only when sent (a source value at
+# the path never rides — the removal rule).
+[[zk.rulebooks.nym_auth.auxiliary_data.to_issuer]]
+alg = "sha-256"
+path = ["eu.europa.ec.eudi.nym_auth.1", "psc"]
+
 [zk.rulebooks.nym_auth.auxiliary_data.to_wallet.opening]
 hkdf = {{ secret_b64url = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", inputs = [
     "issuing_country",
@@ -507,7 +514,14 @@ async fn spawn_service_with_config(
         },
         deferred_interval_seconds: 5,
         auxiliary_data_plans: if config.zk.advertise_auxiliary_data {
-            siros_issuer_service::api::auxiliary_data_plans(&config.zk.rulebooks)
+            // The plans derive against the FIXTURE catalog (vc #850:
+            // every entry names a declared claim; required ≡ mandatory).
+            let source = fetch::CatalogSource::from_config(&config.catalog).unwrap();
+            let catalog =
+                futures_util::FutureExt::now_or_never(async { fetch::load_catalog(&source).await })
+                    .expect("fixture catalog loads")
+                    .expect("fixture catalog builds");
+            siros_issuer_service::api::auxiliary_data_plans(&config.zk.rulebooks, &catalog)
                 .unwrap_or_else(|e| panic!("the fixture's aux-data plans: {e}"))
         } else {
             std::collections::BTreeMap::new()
@@ -3164,6 +3178,9 @@ async fn nym_auth_rulebook_issuance_resolves_salt_and_commitments_from_config() 
                 "eu.europa.ec.eudi.nym_auth.1",
                 "personal_administrative_number"
             ]),
+            // The to_issuer carrier (issue #68): a declared claim like
+            // every other, its commitment wallet-sent.
+            json!(["eu.europa.ec.eudi.nym_auth.1", "psc"]),
             json!(["eu.europa.ec.eudi.nym_auth.1", "ssc"]),
         ],
         "every catalog claim is described, in sorted path order"
@@ -3269,6 +3286,419 @@ async fn nym_auth_rulebook_issuance_resolves_salt_and_commitments_from_config() 
         ssc_commitment.expect("the ssc commitment"),
         expected,
         "the document commits sha-256(opening)"
+    );
+}
+
+/// The wallet's to_issuer commitments (issue #68 / vc #850): the entries
+/// ride the verified key proofs, check against the credential's plan
+/// (path + alg + a base64url sha-256), and merge into the document at
+/// their entry's path — value_type-gated like the to_wallet carriers
+/// (issue #43: `bstr` carries the raw commitment bytes). The removal
+/// rule: a source value at an entry's path NEVER rides — only the
+/// wallet's commitment does. Sources of truth: the Credential Auxiliary
+/// Data extension (vc #850's `walletCommitments`), and the negative
+/// cases its tests cover (`invalid_proof` per rule).
+#[tokio::test]
+async fn the_wallets_to_issuer_commitments_ride_the_proofs_into_the_document() {
+    use base64::Engine as _;
+    use p256::pkcs8::EncodePrivateKey as _;
+
+    let allocator = x_allocator();
+    let service = spawn_service(Arc::new(PermitPdp), allocator, test_signer()).await;
+    let integrator = ec_key();
+    let client = reqwest::Client::new();
+
+    // The wallet's commitment: sha-256 of a fixed opening (the oracle is
+    // the bytes themselves — the document must carry exactly them).
+    let psc = [9u8; 32];
+    let psc_b64url = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(psc);
+    let entry = json!({
+        "type": "hash_commitment",
+        "alg": "sha-256",
+        "path": ["eu.europa.ec.eudi.nym_auth.1", "psc"],
+        "commitment": psc_b64url,
+    });
+
+    // Drive one issuance over a subject that ALSO carries a source value
+    // at the psc path — the removal rule: the source value never rides,
+    // only the wallet's commitment (the proofs carry `auxiliary`).
+    let aux_in_proof = |aux: Value| -> Value { aux };
+    let mut proof_aux = json!([]);
+    proof_aux.as_array_mut().unwrap().push(entry.clone());
+
+    let (created, _) = create_session(
+        &service,
+        &integrator,
+        json!({
+            "credential": "eu.europa.ec.eudi.nym_auth.1",
+            "subject": {
+                "eu.europa.ec.eudi.nym_auth.1": {
+                    "birth_date": "1982-07-12",
+                    "birthplace_country": "SE",
+                    "issuing_country": "SE",
+                    "personal_administrative_number": "18880307-9999",
+                    // A source value at the to_issuer path: the removal
+                    // rule keeps it out of the document.
+                    "psc": "a source value that must never ride",
+                }
+            }
+        }),
+    )
+    .await;
+    let create_status = created.status();
+    let body: Value = created.json().await.unwrap();
+    assert!(create_status.is_success(), "session create: {body}");
+    let offer_uri = body["offer_uri"].as_str().unwrap().to_owned();
+    let offer: Value = client
+        .get(format!(
+            "{}{}",
+            service.base,
+            offer_uri.trim_start_matches(ISSUER_BASE)
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let code = offer["grants"][GRANT_PRE_AUTHORIZED_CODE]["pre-authorized_code"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let token: Value = client
+        .post(format!("{}/token", service.base))
+        .form(&token_form(&[
+            ("grant_type", GRANT_PRE_AUTHORIZED_CODE.to_owned()),
+            ("pre-authorized_code", code),
+        ]))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // The attestation proof carries the wallet's entries (the extension:
+    // `auxiliary_data` rides the key proofs).
+    let attestation_key: jose_rs::jwk::Jwk = serde_json::from_str(
+        r#"{"kty":"EC","x":"ktT77AqMntawPyU772lBg8nd7cwENrYyOL_KWbYN8Jc","y":"67lPXEq5gJdimDYD0AacxLfRfIm2-fSNd3HBqyXXvBI","crv":"P-256","d":"KJEKZo2PQq6E40P6HMenViCVBRXoWD2FDyevRsJnlG0","kid":"attestation-1","alg":"ES256","use":"sig"}"#,
+    )
+    .unwrap();
+    let device_jwk: Value = serde_json::from_str(
+        r#"{"kty":"EC","x":"_MUU-7kbV7WJXhrXJuDaAhHKqvDBHq-a4NH1ekAqo8I","y":"7JpnjHEJoyGLdjw_HkNBI9KU7CsswTrDTb7RSmLZ5m0","crv":"P-256","kid":"device-1","alg":"ES256","use":"sig"}"#,
+    )
+    .unwrap();
+    let attestation_cert_der = {
+        let key = p256::ecdsa::SigningKey::from_slice(
+            &siros_issuer_core::sdjwt_issue::b64u_decode(attestation_key.d.as_deref().unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        let pkcs8 = key.to_pkcs8_der().unwrap();
+        let kp = rcgen::KeyPair::from_pkcs8_der_and_sign_algo(
+            &rustls_pki_types::PrivatePkcs8KeyDer::from(pkcs8.as_bytes()),
+            &rcgen::PKCS_ECDSA_P256_SHA256,
+        )
+        .unwrap();
+        let params =
+            rcgen::CertificateParams::new(vec!["attestation.example.org".to_string()]).unwrap();
+        params.self_signed(&kp).unwrap().der().to_vec()
+    };
+    let mut header = jose_rs::JoseHeader::new("ES256");
+    header.typ = Some("key-attestation+jwt".to_owned());
+    header.x5c = Some(vec![
+        base64::engine::general_purpose::STANDARD.encode(attestation_cert_der.clone())
+    ]);
+    let now = now_unix();
+    let attestation = jose_rs::jws::compact::sign_with_jwk_options(
+        &attestation_key,
+        &serde_json::to_vec(&json!({
+            "attested_keys": [device_jwk],
+            "nonce": token["c_nonce"],
+            "iat": now,
+            "exp": now + 300,
+            "auxiliary_data": aux_in_proof(proof_aux.clone()),
+        }))
+        .unwrap(),
+        &header,
+        &jose_rs::jws::compact::SignOptions::new().with_key_reference_headers(true),
+    )
+    .unwrap();
+
+    let response_encryption_key = jose_rs::jwk::generate_ec("P-256").unwrap();
+    let response = client
+        .post(format!("{}/credential", service.base))
+        .bearer_auth(token["access_token"].as_str().unwrap())
+        .json(&json!({
+            "credential_configuration_id": "eu.europa.ec.eudi.nym_auth.1",
+            "proofs": { "attestation": [attestation] },
+            "credential_response_encryption": {
+                "jwk": response_encryption_key.to_public_jwk(),
+                "alg": "ECDH-ES",
+                "enc": "A128GCM",
+            },
+        }))
+        .send()
+        .await
+        .unwrap();
+    let http_status = response.status();
+    let jwe = response.text().await.unwrap();
+    assert!(
+        http_status.is_success(),
+        "nym_auth credential: {http_status} {jwe}"
+    );
+    let decrypted = siros_issuer_core::response::decrypt_response(&jwe, &response_encryption_key)
+        .expect("the wallet key decrypts the response");
+    let credential: Value = serde_json::from_slice(&decrypted).expect("the decrypted payload");
+
+    // Oracle: the document carries the wallet's psc as the raw bytes (the
+    // bstr carrier), and the SOURCE value at the path never rides.
+    let issuer_signed_bytes = siros_issuer_core::sdjwt_issue::b64u_decode(
+        credential["credentials"][0]["credential"]
+            .as_str()
+            .expect("the mdoc"),
+    )
+    .expect("base64url IssuerSigned");
+    let issuer_signed: ciborium::Value =
+        ciborium::from_reader(issuer_signed_bytes.as_slice()).expect("IssuerSigned CBOR");
+    let doc_map = issuer_signed
+        .as_map()
+        .expect("IssuerSigned is a map")
+        .clone();
+    let get = |key: &str| {
+        doc_map
+            .iter()
+            .find(|(k, _)| matches!(k, ciborium::Value::Text(t) if t == key))
+            .map(|(_, v)| v.clone())
+    };
+    let ns = get("nameSpaces")
+        .and_then(|v| v.into_map().ok().and_then(|m| m.into_iter().next()))
+        .expect("one namespace");
+    assert!(
+        matches!(ns.0, ciborium::Value::Text(t) if t == "eu.europa.ec.eudi.nym_auth.1"),
+        "the doctype namespace"
+    );
+    let items = ns.1.as_array().expect("namespace items").clone();
+    let mut psc_element: Option<Vec<u8>> = None;
+    let mut elements: Vec<(String, ciborium::Value)> = Vec::new();
+    for item in &items {
+        let inner = match item {
+            ciborium::Value::Tag(24, inner) => inner.as_ref().clone(),
+            _ => panic!("item not tag24"),
+        };
+        let bytes = match inner {
+            ciborium::Value::Bytes(b) => b,
+            _ => panic!("tag24 inner not bytes"),
+        };
+        let entry: ciborium::Value = ciborium::from_reader(bytes.as_slice()).unwrap();
+        let map = entry.as_map().expect("item map").clone();
+        let find = |key: &str| {
+            map.iter()
+                .find(|(k, _)| matches!(k, ciborium::Value::Text(t) if t == key))
+                .map(|(_, v)| v.clone())
+        };
+        let id = find("elementIdentifier").and_then(|v| v.as_text().map(str::to_owned));
+        if let (Some(id), Some(value)) = (id, find("elementValue")) {
+            if id == "psc" {
+                if let ciborium::Value::Bytes(bytes) = &value {
+                    psc_element = Some(bytes.clone());
+                }
+            }
+            elements.push((id, value));
+        }
+    }
+    assert_eq!(
+        psc_element.expect("the wallet's psc rides the document"),
+        psc.to_vec(),
+        "the document carries the wallet's commitment bytes (the bstr carrier)"
+    );
+    // The removal rule: the source value at the to_issuer path never
+    // rides — no other element carries it.
+    assert!(
+        !elements.iter().any(|(name, value)| {
+            name != "psc"
+                && matches!(value, ciborium::Value::Text(t)
+                    if t == "a source value that must never ride")
+        }),
+        "the source psc value is nowhere in the document"
+    );
+    // The ssc carrier still rides beside it (the to_wallet direction
+    // unchanged): 4 subject claims + ssc + the wallet's psc.
+    assert_eq!(
+        elements.len(),
+        6,
+        "the items: {:?}",
+        elements.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>()
+    );
+    assert!(
+        elements.iter().any(|(name, _)| name == "ssc"),
+        "the to_wallet ssc still rides"
+    );
+
+    // ── The refusals (vc #850's negative contract, each `invalid_proof`)
+    async fn refusal_flow(
+        service: &TestService,
+        integrator: &jose_rs::jwk::Jwk,
+        aux: Value,
+        attestation_key: &jose_rs::jwk::Jwk,
+        device_jwk: &Value,
+        attestation_cert_der: &[u8],
+        response_encryption_key: &jose_rs::jwk::Jwk,
+    ) -> reqwest::Response {
+        let client = reqwest::Client::new();
+        // A fresh session per refusal (the single-use arm).
+        let (created, _) = create_session(
+            service,
+            integrator,
+            json!({
+                "credential": "eu.europa.ec.eudi.nym_auth.1",
+                "subject": {
+                    "eu.europa.ec.eudi.nym_auth.1": {
+                        "birth_date": "1982-07-12",
+                        "birthplace_country": "SE",
+                        "issuing_country": "SE",
+                        "personal_administrative_number": "18880307-9999",
+                    }
+                }
+            }),
+        )
+        .await;
+        let create_status = created.status();
+        let body: Value = created.json().await.unwrap();
+        assert!(create_status.is_success(), "session create: {body}");
+        let offer_uri = body["offer_uri"].as_str().unwrap().to_owned();
+        let offer: Value = client
+            .get(format!(
+                "{}{}",
+                service.base,
+                offer_uri.trim_start_matches(ISSUER_BASE)
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let code = offer["grants"][GRANT_PRE_AUTHORIZED_CODE]["pre-authorized_code"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let token: Value = client
+            .post(format!("{}/token", service.base))
+            .form(&token_form(&[
+                ("grant_type", GRANT_PRE_AUTHORIZED_CODE.to_owned()),
+                ("pre-authorized_code", code),
+            ]))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let mut header = jose_rs::JoseHeader::new("ES256");
+        header.typ = Some("key-attestation+jwt".to_owned());
+        header.x5c = Some(vec![
+            base64::engine::general_purpose::STANDARD.encode(attestation_cert_der)
+        ]);
+        let now = now_unix();
+        let attestation = jose_rs::jws::compact::sign_with_jwk_options(
+            attestation_key,
+            &serde_json::to_vec(&json!({
+                "attested_keys": [device_jwk.clone()],
+                "nonce": token["c_nonce"],
+                "iat": now,
+                "exp": now + 300,
+                "auxiliary_data": aux,
+            }))
+            .unwrap(),
+            &header,
+            &jose_rs::jws::compact::SignOptions::new().with_key_reference_headers(true),
+        )
+        .unwrap();
+        client
+            .post(format!("{}/credential", service.base))
+            .bearer_auth(token["access_token"].as_str().unwrap())
+            .json(&json!({
+                "credential_configuration_id": "eu.europa.ec.eudi.nym_auth.1",
+                "proofs": { "attestation": [attestation] },
+                "credential_response_encryption": {
+                    "jwk": response_encryption_key.to_public_jwk(),
+                    "alg": "ECDH-ES",
+                    "enc": "A128GCM",
+                },
+            }))
+            .send()
+            .await
+            .unwrap()
+    }
+
+    // A wrong-path entry: the plan lists no such entry.
+    let response = refusal_flow(
+        &service,
+        &integrator,
+        json!([{
+            "type": "hash_commitment", "alg": "sha-256",
+            "path": ["eu.europa.ec.eudi.nym_auth.1", "not-configured"],
+            "commitment": psc_b64url,
+        }]),
+        &attestation_key,
+        &device_jwk,
+        &attestation_cert_der,
+        &response_encryption_key,
+    )
+    .await;
+    let status = response.status();
+    let text = response.text().await.unwrap();
+    assert!(
+        text.contains("invalid_proof") && text.contains("auxiliary_data"),
+        "a wrong-path entry refuses invalid_proof: {status} {text}"
+    );
+
+    // A wallet entry carrying `required` (the response members never
+    // travel back).
+    let response = refusal_flow(
+        &service,
+        &integrator,
+        json!([{
+            "type": "hash_commitment", "alg": "sha-256",
+            "path": ["eu.europa.ec.eudi.nym_auth.1", "psc"],
+            "commitment": psc_b64url,
+            "required": true,
+        }]),
+        &attestation_key,
+        &device_jwk,
+        &attestation_cert_der,
+        &response_encryption_key,
+    )
+    .await;
+    let status = response.status();
+    let text = response.text().await.unwrap();
+    assert!(
+        text.contains("invalid_proof") && text.contains("auxiliary_data"),
+        "a wallet entry carrying required refuses invalid_proof: {status} {text}"
+    );
+
+    // A commitment that is not a sha-256 hash (not 32 bytes).
+    let short = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([1u8; 8]);
+    let response = refusal_flow(
+        &service,
+        &integrator,
+        json!([{
+            "type": "hash_commitment", "alg": "sha-256",
+            "path": ["eu.europa.ec.eudi.nym_auth.1", "psc"],
+            "commitment": short,
+        }]),
+        &attestation_key,
+        &device_jwk,
+        &attestation_cert_der,
+        &response_encryption_key,
+    )
+    .await;
+    let status = response.status();
+    let text = response.text().await.unwrap();
+    assert!(
+        text.contains("invalid_proof") && text.contains("auxiliary_data"),
+        "a non-sha-256 commitment refuses invalid_proof: {status} {text}"
     );
 }
 
@@ -4109,6 +4539,7 @@ async fn retention_sweeper_expires_purges_and_hard_deletes() {
         offer_uuid: Some(format!("offer-{tag}")),
         transaction_id_hash: None,
         pending_holder_jwks: None,
+        pending_auxiliary_data: None,
         identity_match_sealed: None,
         pre_authorized_code_hash: Some(format!("hash-{tag}")),
         pre_authorized_code_sealed: Some(vec![4, 5, 6]),

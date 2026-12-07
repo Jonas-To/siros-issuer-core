@@ -195,6 +195,16 @@
               }
             ],
             "value_type": "bstr"
+          },
+          "psc": {
+            "mandatory": false,
+            "display": [
+              {
+                "name": "PSC commitment",
+                "locale": "en"
+              }
+            ],
+            "value_type": "bstr"
           }
         }
       }

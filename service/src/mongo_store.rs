@@ -882,9 +882,12 @@ impl SessionStore for MongoStore {
         id: &SessionId,
         transaction_id_hash: String,
         holder_jwks: Vec<serde_json::Value>,
+        auxiliary_data: Vec<serde_json::Value>,
     ) -> Result<()> {
         let holder_jwks_doc =
             bson::to_bson(&holder_jwks).map_err(|e| Error::invalid_input(format!("jwks: {e}")))?;
+        let auxiliary_data_doc = bson::to_bson(&auxiliary_data)
+            .map_err(|e| Error::invalid_input(format!("auxiliary data: {e}")))?;
         let result = self
             .sessions
             .update_one(
@@ -897,6 +900,7 @@ impl SessionStore for MongoStore {
                     "$set": {
                         "record.transaction_id_hash": transaction_id_hash.clone(),
                         "record.pending_holder_jwks": holder_jwks_doc,
+                        "record.pending_auxiliary_data": auxiliary_data_doc,
                         "transaction_id_hash": transaction_id_hash,
                     }
                 },

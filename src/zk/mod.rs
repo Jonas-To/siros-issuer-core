@@ -236,7 +236,9 @@ pub struct AuxiliaryDataEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub opening: Option<String>,
     /// to_issuer: the wallet MUST send a commitment for this path.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    /// Defaultable: a wallet entry omits it (the response members never
+    /// travel back — vc #850's member rule).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub required: bool,
     /// How the claim at Path carries the commitment in the credential:
     /// "base64url", "base64" or "hex".
@@ -267,6 +269,104 @@ pub fn encode_commitment(encoding: &str, commitment: &[u8]) -> Result<String> {
 pub fn decode_commitment(value: &str) -> Result<Vec<u8>> {
     base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, value)
         .map_err(|_| Error::invalid_input("wallet commitment not base64url"))
+}
+
+/// The wallet's entries checked against the plan's `to_issuer` entries —
+/// vc #850's contract (SUNET/vc "nym_auth issuance with Credential
+/// Auxiliary Data", merged; the alignment issue #68):
+///
+/// - each entry the wallet sends must match a `to_issuer` entry by
+///   `type` and `path`, and its `alg` must be the matched entry's;
+/// - the `commitment` decodes as base64url and is a SHA-256 hash (32
+///   bytes);
+/// - the wallet sends every `required` entry;
+/// - a wallet entry that carries an `opening`, an `encoding` or
+///   `required` is refused: the wallet sends `{type, alg, path,
+///   commitment}` only (the response members never travel back).
+///
+/// Returns the matched plan entries with their decoded commitments, in
+/// the wallet's order. Every refusal is `invalid_proof` with vc's
+/// descriptions (`auxiliary_data: …`).
+pub fn wallet_commitments<'a>(
+    to_issuer: &'a [AuxiliaryDataEntry],
+    from_wallet: &[AuxiliaryDataEntry],
+) -> Result<Vec<(&'a AuxiliaryDataEntry, Vec<u8>)>> {
+    let invalid =
+        |description: String| Error::invalid_proof(format!("auxiliary_data: {description}"));
+    fn entry_like<'a>(
+        entries: &'a [AuxiliaryDataEntry],
+        like: &AuxiliaryDataEntry,
+    ) -> Option<&'a AuxiliaryDataEntry> {
+        entries
+            .iter()
+            .find(|entry| entry.kind == like.kind && entry.path == like.path)
+    }
+    let mut out = Vec::with_capacity(from_wallet.len());
+    for entry in from_wallet {
+        // The wallet sends {type, alg, path, commitment} only.
+        if entry.opening.is_some() {
+            return Err(invalid(format!(
+                "the entry for {:?} carries an opening",
+                entry.path
+            )));
+        }
+        if entry.encoding.is_some() {
+            return Err(invalid(format!(
+                "the entry for {:?} carries an encoding",
+                entry.path
+            )));
+        }
+        if entry.required {
+            return Err(invalid(format!(
+                "the entry for {:?} carries required",
+                entry.path
+            )));
+        }
+        let Some(want) = entry_like(to_issuer, entry) else {
+            return Err(invalid(format!(
+                "to_issuer of this credential lists no entry for {:?}",
+                entry.path
+            )));
+        };
+        if entry.alg != want.alg {
+            return Err(invalid(format!(
+                "the entry for {:?} must use alg {}",
+                entry.path, want.alg
+            )));
+        }
+        let Some(commitment) = entry.commitment.as_deref() else {
+            return Err(invalid(format!(
+                "the entry for {:?} carries no commitment",
+                entry.path
+            )));
+        };
+        let value = decode_commitment(commitment).map_err(|_| {
+            invalid(format!(
+                "the commitment for {:?} must be a base64url sha-256 hash",
+                entry.path
+            ))
+        })?;
+        if value.len() != 32 {
+            return Err(invalid(format!(
+                "the commitment for {:?} must be a base64url sha-256 hash",
+                entry.path
+            )));
+        }
+        out.push((want, value));
+    }
+    for want in to_issuer {
+        if want.required
+            && !from_wallet
+                .iter()
+                .any(|sent| sent.kind == want.kind && sent.path == want.path)
+        {
+            return Err(invalid(format!(
+                "the entry for {:?} is required",
+                want.path
+            )));
+        }
+    }
+    Ok(out)
 }
 
 fn hex(bytes: &[u8]) -> String {

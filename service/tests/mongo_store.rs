@@ -56,6 +56,7 @@ fn record(id: &SessionId, state: St, expires_at: i64) -> SessionRecord {
         tx_code_failures: 0,
         transaction_id_hash: None,
         pending_holder_jwks: None,
+        pending_auxiliary_data: None,
         identity_match_sealed: None,
         tx_code_spec: None,
         auth: None,
@@ -414,7 +415,12 @@ async fn transaction_arm_is_single_use_and_session_bound() {
     };
     let holder_jwk = json!({"kty": "EC", "crv": "P-256", "x": "e", "y": "d"});
     store
-        .set_transaction(&owner, txn_hash.clone(), vec![holder_jwk.clone()])
+        .set_transaction(
+            &owner,
+            txn_hash.clone(),
+            vec![holder_jwk.clone()],
+            Vec::new(),
+        )
         .await
         .unwrap();
 
@@ -422,7 +428,7 @@ async fn transaction_arm_is_single_use_and_session_bound() {
     let mut other_txn = txn_hash.clone();
     other_txn.push('x'); // a distinct id, same session
     assert!(store
-        .set_transaction(&owner, other_txn, Vec::new())
+        .set_transaction(&owner, other_txn, Vec::new(), Vec::new())
         .await
         .is_err());
     // An arm on a non-pending session refuses.
@@ -432,7 +438,12 @@ async fn transaction_arm_is_single_use_and_session_bound() {
         .await
         .unwrap();
     assert!(store
-        .set_transaction(&offered, "urn:txn:siros:offered".to_owned(), Vec::new())
+        .set_transaction(
+            &offered,
+            "urn:txn:siros:offered".to_owned(),
+            Vec::new(),
+            Vec::new()
+        )
         .await
         .is_err());
 

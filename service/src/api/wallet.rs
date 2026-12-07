@@ -180,12 +180,27 @@ pub async fn credential_issuer_metadata(
     // CURRENT key; the boot leaves the static copy empty (this is its
     // only reader).
     paths.request_encryption_jwk = signing.request_encryption_jwk.clone();
+    // The plans' `required` re-derives against the LIVE catalog
+    // snapshot (vc #850: the published `required` and the claim's
+    // `mandatory` always agree — a refresh that flips a mandatory
+    // must not publish a stale one).
+    let live_plans = state
+        .auxiliary_data_plans
+        .iter()
+        .map(|(id, plan)| {
+            let live = siros_issuer_core::catalog::resolve(&catalog, id)
+                .ok()
+                .map(|credential| super::with_live_required(plan, credential))
+                .unwrap_or_else(|| plan.clone());
+            (id.clone(), live)
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
     let metadata = siros_issuer_core::oid4vci::metadata_from_catalog(
         &state.issuer_base,
         &catalog,
         state.authorization_servers.clone(),
         &paths,
-        &state.auxiliary_data_plans,
+        &live_plans,
         // The deployment's own posture (issue #21): the announced
         // truth, enforced at the endpoint.
         state.response_encryption_required,
@@ -911,6 +926,32 @@ fn decrypt_jwt_request(
     }
 }
 
+/// The wallet's `auxiliary_data` entries from the request's key proofs
+/// (issue #68 / vc #850): every proof must carry the SAME entries — a
+/// disagreement between proofs is a refusal, never a merge.
+#[allow(clippy::result_large_err)]
+fn wallet_auxiliary_data(
+    proofs: &[(String, String)],
+) -> HandlerResult<Vec<siros_issuer_core::zk::AuxiliaryDataEntry>> {
+    let mut agreed: Option<Vec<siros_issuer_core::zk::AuxiliaryDataEntry>> = None;
+    for (_proof_type, jwt) in proofs {
+        let entries = crate::auth::proof_auxiliary_data(jwt).map_err(err)?;
+        match &agreed {
+            None => agreed = Some(entries),
+            Some(seen) => {
+                let same = seen.len() == entries.len()
+                    && serde_json::to_value(seen).ok() == serde_json::to_value(&entries).ok();
+                if !same {
+                    return Err(err(Error::invalid_proof(
+                        "auxiliary_data: the key proofs carry different auxiliary_data",
+                    )));
+                }
+            }
+        }
+    }
+    Ok(agreed.unwrap_or_default())
+}
+
 /// RFC 7638 SHA-256 thumbprint of a JWK — the batch binding-key
 /// distinctness check (the suite compares these:
 /// VCIEnsureBatchBindingKeysAreDistinct).
@@ -1151,9 +1192,21 @@ async fn credential_inner(
         }
     }
 
+    // The wallet's to_issuer commitments (the Credential Auxiliary Data
+    // extension, issue #68 / vc #850): the entries ride the VERIFIED key
+    // proofs — every proof must carry the same entries (vc's agreement
+    // rule). The per-credential check runs at the issuance step (the
+    // plan and its live `required` resolve against the snapshot there);
+    // the matched commitments merge into each credential at their
+    // entry's path, and a source value at an entry's path never rides
+    // (only the wallet's commitment does).
+    let wallet_auxiliary_data = wallet_auxiliary_data(&proofs)?;
+
     // Deferred issuance (design §7.6, Final §9): armed here, issued at
     // poll. The arm carries the verified holder keys (the deferred
-    // request carries only `transaction_id`); the session defers into
+    // request carries only `transaction_id`) AND the wallet's verified
+    // to_issuer entries (the commitments ride the initial request's key
+    // proofs — they must survive the deferral); the session defers into
     // `pending` and the wallet polls `/deferred-credential` until this
     // issuer completes the issuance exactly once.
     if state.endpoint_paths.deferred_credential.is_some() {
@@ -1172,6 +1225,11 @@ async fn credential_inner(
                     .map(serde_json::to_value)
                     .collect::<Result<_, _>>()
                     .map_err(|e| err(Error::invalid_input(format!("holder jwk: {e}"))))?,
+                wallet_auxiliary_data
+                    .iter()
+                    .map(serde_json::to_value)
+                    .collect::<Result<_, _>>()
+                    .map_err(|e| err(Error::invalid_input(format!("auxiliary data: {e}"))))?,
             )
             .await
             .map_err(|e| credential_err(&state, &e))?;
@@ -1188,7 +1246,8 @@ async fn credential_inner(
         return credential_response(&state, &headers, &response, None);
     }
 
-    let (entries, metadata) = issue_session_entries(&state, &record, &holder_jwks, now).await?;
+    let (entries, metadata) =
+        issue_session_entries(&state, &record, &holder_jwks, &wallet_auxiliary_data, now).await?;
 
     let response = CredentialResponse {
         credentials: entries,
@@ -1318,6 +1377,7 @@ async fn issue_session_entries(
     state: &AppState,
     record: &crate::store::SessionRecord,
     holder_jwks: &[jose_rs::jwk::Jwk],
+    wallet_auxiliary_data: &[siros_issuer_core::zk::AuxiliaryDataEntry],
     now: i64,
 ) -> HandlerResult<(Vec<CredentialEntry>, Option<CredentialMetadata>)> {
     let is_mdoc =
@@ -1344,6 +1404,7 @@ async fn issue_session_entries(
                 record.clone(),
                 subject.clone(),
                 holder_jwk.clone(),
+                wallet_auxiliary_data,
                 now,
                 time_bucket_secs,
             )
@@ -1362,6 +1423,7 @@ async fn issue_session_entries(
                     record.clone(),
                     &subject,
                     holder_jwk.clone(),
+                    wallet_auxiliary_data,
                     status_ref,
                     now,
                     time_bucket_secs,
@@ -1589,11 +1651,22 @@ pub async fn deferred_credential(
         .map(|v| serde_json::from_value(v.clone()))
         .collect::<Result<_, _>>()
         .map_err(|e| err(Error::invalid_input(format!("armed holder key: {e}"))))?;
+    // The armed to_issuer entries (issue #68): the wallet's commitments
+    // ride the initial request's key proofs; the arm carries them.
+    let wallet_auxiliary_data: Vec<siros_issuer_core::zk::AuxiliaryDataEntry> = record
+        .pending_auxiliary_data
+        .clone()
+        .unwrap_or_default()
+        .iter()
+        .map(|v| serde_json::from_value(v.clone()))
+        .collect::<Result<_, _>>()
+        .map_err(|e| err(Error::invalid_input(format!("armed auxiliary data: {e}"))))?;
 
     // One issuance routine, two entry points (§7.6): the entries'
     // builders run the `issued` transition internally, exactly as the
     // immediate path does.
-    let (entries, metadata) = issue_session_entries(&state, &record, &holder_jwks, now).await?;
+    let (entries, metadata) =
+        issue_session_entries(&state, &record, &holder_jwks, &wallet_auxiliary_data, now).await?;
 
     let response = CredentialResponse {
         credentials: entries,
@@ -1762,6 +1835,7 @@ async fn par_inner(
         pre_authorized_code_hash: None,
         transaction_id_hash: None,
         pending_holder_jwks: None,
+        pending_auxiliary_data: None,
         identity_match_sealed: None,
         pre_authorized_code_sealed: None,
         tx_code_hash: None,
@@ -1916,6 +1990,72 @@ fn catalog_format(state: &AppState, configuration_id: &str) -> Option<String> {
         .map(|credential| credential.format.clone())
 }
 
+/// The plan's wire entries in the check's entry shape (the metadata
+/// form carries no values; the check fills the wallet's side).
+fn to_zk_entries(
+    entries: &[siros_issuer_core::oid4vci::AuxiliaryDataWireEntry],
+) -> Vec<siros_issuer_core::zk::AuxiliaryDataEntry> {
+    entries
+        .iter()
+        .map(|entry| siros_issuer_core::zk::AuxiliaryDataEntry {
+            kind: entry.entry_type.clone(),
+            alg: entry.alg.clone().unwrap_or_default(),
+            path: entry.path.clone(),
+            commitment: None,
+            opening: None,
+            required: entry.required,
+            encoding: entry.encoding.clone(),
+        })
+        .collect()
+}
+
+/// Remove the value at `path` from a claims map (the vc removal rule:
+/// a source value at a to_issuer entry's path never rides — only the
+/// wallet's commitment does).
+fn remove_at_path(map: &mut serde_json::Map<String, serde_json::Value>, path: &[String]) {
+    let Some((first, rest)) = path.split_first() else {
+        return;
+    };
+    if rest.is_empty() {
+        map.remove(first);
+        return;
+    }
+    if let Some(child) = map
+        .get_mut(first)
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        remove_at_path(child, rest);
+    }
+}
+
+/// Insert a value at `path` in a claims map, creating the intermediate
+/// objects (the commitment merge — the placement rule keeps the entry
+/// paths flat-to-claim).
+fn insert_at_path(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    path: &[String],
+    value: serde_json::Value,
+) {
+    let Some((first, rest)) = path.split_first() else {
+        return;
+    };
+    if rest.is_empty() {
+        map.insert(first.clone(), value);
+        return;
+    }
+    let entry = map
+        .entry(first.clone())
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    if !entry.is_object() {
+        *entry = serde_json::Value::Object(serde_json::Map::new());
+    }
+    insert_at_path(
+        entry.as_object_mut().expect("just made an object"),
+        rest,
+        value,
+    );
+}
+
 /// mso_mdoc issuance (design §8.2): build the IssuerSigned from the
 /// session's subject data (namespace = doctype, elements from the
 /// subject's claims), sign the MSO with the issuer key (COSE_Sign1 via
@@ -1924,12 +2064,15 @@ fn catalog_format(state: &AppState, configuration_id: &str) -> Option<String> {
 /// claims concealed unless `sd: "never"`, the status reference recorded and the
 /// Issued transition applied. Shared by the single (`/credential`) and
 /// batch (`/batch-credential`) endpoints — one call per entry.
+/// The wallet's to_issuer commitments (issue #68 / vc #850) check against
+/// the credential's plan and merge at their entry's path.
 #[allow(clippy::too_many_arguments, clippy::result_large_err)]
 async fn issue_sdjwt_entry(
     state: &AppState,
     record: crate::store::SessionRecord,
     subject: &serde_json::Value,
     holder_jwk: jose_rs::jwk::Jwk,
+    wallet_auxiliary_data: &[siros_issuer_core::zk::AuxiliaryDataEntry],
     status_ref: siros_issuer_core::status_client::StatusRef,
     now: i64,
     time_bucket_secs: i64,
@@ -1976,6 +2119,33 @@ async fn issue_sdjwt_entry(
     // Subject claims are concealed, except those the type metadata declares
     // `sd: "never"` (a rulebook that forbids selective disclosure).
     let subject_claims = siros_issuer_core::catalog::credential_claims(credential, subject);
+    // The wallet's to_issuer commitments (issue #68 / vc #850): the
+    // credential's plan decides — the entries the wallet sent must
+    // match its to_issuer plan (path, alg, a base64url sha-256), every
+    // `required` entry must be sent, and a source value at an entry's
+    // path never rides (only the wallet's commitment does — the vc
+    // removal rule). A plain credential with wallet entries refuses
+    // here (its empty plan matches nothing).
+    let plan = state
+        .auxiliary_data_plans
+        .get(&record.credential_configuration_id)
+        .map(|plan| super::with_live_required(plan, credential));
+    // No plan: any wallet entry is a refusal (vc: to_issuer of this
+    // credential lists no entry).
+    let to_issuer = plan
+        .as_ref()
+        .map(|plan| to_zk_entries(&plan.to_issuer))
+        .unwrap_or_default();
+    let matched = siros_issuer_core::zk::wallet_commitments(&to_issuer, wallet_auxiliary_data)
+        .map_err(|e| credential_err(state, &e))?;
+    let to_issuer_paths: Vec<Vec<String>> = plan
+        .as_ref()
+        .map(|p| p.to_issuer.iter().map(|entry| entry.path.clone()).collect())
+        .unwrap_or_default();
+    let mut subject_claims = subject_claims;
+    for path in &to_issuer_paths {
+        remove_at_path(&mut subject_claims, path);
+    }
     let conceal = siros_issuer_core::catalog::concealed_claims(credential, &subject_claims)
         .map_err(|e| credential_err(state, &e))?
         .into_iter()
@@ -1986,6 +2156,30 @@ async fn issue_sdjwt_entry(
         .as_object_mut()
         .expect("claims literal is an object")
         .extend(subject_claims);
+    // The wallet's commitments merge at their entry's path, encoded per
+    // the plan entry's `encoding` (default base64url — the extension's
+    // one text form), concealed with their claim's disclosures (the
+    // placement rule declared them `sd: "always"`).
+    let mut conceal = conceal;
+    for (entry, commitment) in &matched {
+        let encoding = entry.encoding.as_deref().unwrap_or("base64url");
+        let text = siros_issuer_core::zk::encode_commitment(encoding, commitment)
+            .map_err(|e| credential_err(state, &e))?;
+        insert_at_path(
+            claims.as_object_mut().expect("claims literal is an object"),
+            &entry.path,
+            serde_json::Value::String(text),
+        );
+        if !conceal.iter().any(|path: &Vec<Seg>| {
+            path.len() == entry.path.len()
+                && path
+                    .iter()
+                    .zip(&entry.path)
+                    .all(|(seg, name)| matches!(seg, Seg::Key(k) if k == name))
+        }) {
+            conceal.push(entry.path.iter().cloned().map(Seg::Key).collect());
+        }
+    }
 
     // One signing generation (issue #61): the chain riding the JWS
     // header and the signing key come from the same snapshot — the
@@ -2033,6 +2227,7 @@ async fn issue_mdoc_entries(
     record: crate::store::SessionRecord,
     subject: serde_json::Value,
     device_jwk: jose_rs::jwk::Jwk,
+    wallet_auxiliary_data: &[siros_issuer_core::zk::AuxiliaryDataEntry],
     now: i64,
     time_bucket_secs: i64,
 ) -> HandlerResult<(
@@ -2100,6 +2295,33 @@ async fn issue_mdoc_entries(
         };
 
     let mut builder = MsoBuilder::new(&record.credential_configuration_id, salt_policy);
+    // The wallet's to_issuer commitments (issue #68 / vc #850): the
+    // credential's plan decides — matched by path+alg, base64url
+    // sha-256, every `required` entry sent; a source value at an
+    // entry's path never rides (the removal rule), so the claims loop
+    // skips the to_issuer paths and only the wallet's commitment adds.
+    let plan = state
+        .auxiliary_data_plans
+        .get(&record.credential_configuration_id)
+        .map(|plan| super::with_live_required(plan, credential));
+    let to_issuer = plan
+        .as_ref()
+        .map(|plan| to_zk_entries(&plan.to_issuer))
+        .unwrap_or_default();
+    let matched = siros_issuer_core::zk::wallet_commitments(&to_issuer, wallet_auxiliary_data)
+        .map_err(|e| credential_err(state, &e))?;
+    let to_issuer_elements: Vec<(String, String)> = plan
+        .as_ref()
+        .map(|plan| {
+            plan.to_issuer
+                .iter()
+                .filter_map(|entry| match entry.path.as_slice() {
+                    [namespace, element] => Some((namespace.clone(), element.clone())),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     for claim in &credential.claims {
         // Fail closed: a malformed catalog path is refused, never patched.
         let [Some(namespace), Some(element)] = claim.path.as_slice() else {
@@ -2111,6 +2333,14 @@ async fn issue_mdoc_entries(
                 )),
             ));
         };
+        // A to_issuer entry's element never rides its source value —
+        // only the wallet's commitment (the removal rule).
+        if to_issuer_elements
+            .iter()
+            .any(|(ns, el)| ns == namespace && el == element)
+        {
+            continue;
+        }
         // Absent optional claims are skipped; mandatories were gated at
         // session creation.
         let Some(value) = resolve_claim_path(&subject, &claim.path) else {
@@ -2170,6 +2400,43 @@ async fn issue_mdoc_entries(
             derived.text.clone(),
         )
         .map_err(|e| credential_err(state, &e))?;
+        match form {
+            siros_issuer_core::catalog::CommitmentClaimForm::Bytes(bytes) => {
+                builder
+                    .add_bytes(namespace, element, bytes)
+                    .map_err(|e| credential_err(state, &e))?;
+            }
+            siros_issuer_core::catalog::CommitmentClaimForm::Text(text) => {
+                builder
+                    .add_element(namespace, element, serde_json::json!(text))
+                    .map_err(|e| credential_err(state, &e))?;
+            }
+        }
+    }
+    // The wallet's commitments become document elements the same way
+    // (issue #68 / vc #850): the value_type-gated form (bstr bytes or
+    // the encoding's text — issue #43's carriers), one per matched
+    // to_issuer entry, ONLY when the wallet sent it (the removal rule:
+    // an unsent entry's element never rides, whatever the source
+    // held).
+    for (entry, commitment) in &matched {
+        let [namespace, element] = entry.path.as_slice() else {
+            return Err(credential_err(
+                state,
+                &Error::catalog_invalid(format!(
+                    "rulebook to_issuer path {:?} is not [namespace, element]",
+                    entry.path
+                )),
+            ));
+        };
+        let value_type =
+            siros_issuer_core::catalog::claim_value_type(credential, namespace, element);
+        let encoding = entry.encoding.as_deref().unwrap_or("base64url");
+        let text = siros_issuer_core::zk::encode_commitment(encoding, commitment)
+            .map_err(|e| credential_err(state, &e))?;
+        let form =
+            siros_issuer_core::catalog::commitment_claim_form(value_type, commitment.clone(), text)
+                .map_err(|e| credential_err(state, &e))?;
         match form {
             siros_issuer_core::catalog::CommitmentClaimForm::Bytes(bytes) => {
                 builder

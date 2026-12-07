@@ -89,3 +89,93 @@ fn commitment_is_sha256_and_encodable() {
     assert!(hash_commitment("sha-512", &opening).is_err());
     assert!(hash_commitment("sha-256", &[]).is_err());
 }
+
+/// The wallet's to_issuer entries checked against the plan (vc #850's
+/// `walletCommitments` contract — issue #68): match by type and path,
+/// alg equality, a base64url sha-256 commitment, the `required`
+/// entries sent, and the wallet sends {type, alg, path, commitment}
+/// only (the response members never travel back).
+#[test]
+fn wallet_commitments_follow_vc_850s_contract() {
+    use siros_issuer_core::zk::AuxiliaryDataEntry;
+
+    let entry = |path: &str, commitment: Option<&str>| AuxiliaryDataEntry {
+        kind: "hash_commitment".to_owned(),
+        alg: "sha-256".to_owned(),
+        path: vec!["ns".to_owned(), path.to_owned()],
+        commitment: commitment.map(str::to_owned),
+        opening: None,
+        required: false,
+        encoding: None,
+    };
+    let commitment = encode_commitment("base64url", &[5u8; 32]).unwrap();
+
+    // A matching entry with a valid commitment is accepted.
+    let plan = [entry("psc", None)];
+    let wallet = [entry("psc", Some(&commitment))];
+    let matched = siros_issuer_core::zk::wallet_commitments(&plan, &wallet).unwrap();
+    assert_eq!(matched.len(), 1);
+    assert_eq!(matched[0].0.path, vec!["ns", "psc"]);
+    assert_eq!(matched[0].1, vec![5u8; 32]);
+
+    // A `required` plan entry the wallet did not send refuses.
+    let mut required_plan = plan.clone();
+    required_plan[0].required = true;
+    let err = siros_issuer_core::zk::wallet_commitments(&required_plan, &[]).unwrap_err();
+    assert_eq!(err.code, "invalid_proof");
+    assert!(err.message.contains("is required"), "{}", err.message);
+
+    // A wrong alg refuses with vc's description.
+    let mut wrong_alg = entry("psc", Some(&commitment));
+    wrong_alg.alg = "sha-512".to_owned();
+    let err = siros_issuer_core::zk::wallet_commitments(&plan, &[wrong_alg]).unwrap_err();
+    assert!(
+        err.message.contains("must use alg sha-256"),
+        "{}",
+        err.message
+    );
+
+    // A wallet entry with no plan match refuses (vc: to_issuer of this
+    // credential lists no entry) — the empty-plan case.
+    let err = siros_issuer_core::zk::wallet_commitments(&[], &wallet).unwrap_err();
+    assert!(err.message.contains("lists no entry"), "{}", err.message);
+
+    // The member rules: the response members never travel back.
+    for (member, value) in [
+        ("opening", serde_json::Value::String(commitment.clone())),
+        (
+            "encoding",
+            serde_json::Value::String("base64url".to_owned()),
+        ),
+        ("required", serde_json::Value::Bool(true)),
+    ] {
+        let mut extra = entry("psc", Some(&commitment));
+        let text = format!(
+            "{{\"{member}\":{}}}",
+            value.to_string().replace('"', "\\\"")
+        );
+        match member {
+            "opening" => extra.opening = Some(commitment.clone()),
+            "encoding" => extra.encoding = Some("base64url".to_owned()),
+            _ => extra.required = true,
+        }
+        let _ = text;
+        let err = siros_issuer_core::zk::wallet_commitments(&plan, &[extra]).unwrap_err();
+        assert!(
+            err.message.contains(&format!("carries an {member}"))
+                || err.message.contains("carries required"),
+            "{member}: {}",
+            err.message
+        );
+    }
+
+    // A commitment that is not 32 bytes refuses (a sha-256 hash).
+    let short = encode_commitment("base64url", &[1u8; 8]).unwrap();
+    let err = siros_issuer_core::zk::wallet_commitments(&plan, &[entry("psc", Some(&short))])
+        .unwrap_err();
+    assert!(
+        err.message.contains("must be a base64url sha-256 hash"),
+        "{}",
+        err.message
+    );
+}

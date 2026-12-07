@@ -280,12 +280,15 @@ async fn run(config_path: &str) -> siros_issuer_core::Result<()> {
     // configurations, derived from each rulebook's plan — advertised
     // only when `advertise_auxiliary_data` is on (the OIDF 1.0 schema
     // branch has no such member; the conformance profile's metadata
-    // stays byte-identical with the toggle off).
+    // stays byte-identical with the toggle off). The boot catalog joins
+    // the derivation (vc #850: required ≡ the claim's mandatory, the
+    // placement checks fail-closed).
     let auxiliary_data_plans = if config.zk.advertise_auxiliary_data {
-        siros_issuer_service::api::auxiliary_data_plans(&config.zk.rulebooks).unwrap_or_else(|e| {
-            eprintln!("siros-issuer-service: {e}");
-            std::process::exit(1);
-        })
+        siros_issuer_service::api::auxiliary_data_plans(&config.zk.rulebooks, &catalog)
+            .unwrap_or_else(|e| {
+                eprintln!("siros-issuer-service: {e}");
+                std::process::exit(1);
+            })
     } else {
         std::collections::BTreeMap::new()
     };

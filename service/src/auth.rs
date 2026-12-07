@@ -254,6 +254,40 @@ pub fn verify_jwt_proof(
     Ok(jwk)
 }
 
+/// The `auxiliary_data` entries a key proof carries — the wallet's
+/// to_issuer commitments (the Credential Auxiliary Data extension; vc
+/// #850: the entries ride the verified proof's payload, `jwt` and
+/// `attestation` proofs alike). Absent member = none. The proof MUST
+/// already be verified — this only reads the payload.
+pub fn proof_auxiliary_data(proof: &str) -> Result<Vec<siros_issuer_core::zk::AuxiliaryDataEntry>> {
+    let payload_b64 = proof
+        .split('.')
+        .nth(1)
+        .ok_or_else(|| Error::new(code::INVALID_PROOF, "proof is not a compact JWT"))?;
+    let payload = siros_issuer_core::sdjwt_issue::b64u_decode(payload_b64)
+        .map_err(|_| Error::new(code::INVALID_PROOF, "proof payload is not base64url"))?;
+    let claims: Value = serde_json::from_slice(&payload)
+        .map_err(|e| Error::new(code::INVALID_PROOF, format!("proof claims: {e}")))?;
+    match claims.get("auxiliary_data") {
+        None => Ok(Vec::new()),
+        Some(Value::Array(entries)) => entries
+            .iter()
+            .map(|entry| {
+                serde_json::from_value(entry.clone()).map_err(|e| {
+                    Error::new(
+                        code::INVALID_PROOF,
+                        format!("auxiliary_data: the entry does not parse: {e}"),
+                    )
+                })
+            })
+            .collect(),
+        Some(_) => Err(Error::new(
+            code::INVALID_PROOF,
+            "auxiliary_data: the claim is not an array",
+        )),
+    }
+}
+
 /// An attestation proof (OpenID4VCI 1.0 Appendix D.1): a JWT whose
 /// `attested_keys` claim carries the device key(s) and whose signature
 /// verifies against its own `x5c` leaf (self-consistency — trust in the

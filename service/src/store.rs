@@ -85,6 +85,12 @@ pub struct SessionRecord {
     /// (Final §9), so the keys the initial request proved must survive
     /// the deferral. Public key material only, never subject data.
     pub pending_holder_jwks: Option<Vec<serde_json::Value>>,
+    /// Deferred issuance: the wallet's verified to_issuer auxiliary-data
+    /// entries, carried by the arm for the same reason (issue #68 — the
+    /// commitments ride the initial request's key proofs; the deferred
+    /// request carries none). The entries the plan matched, re-checked
+    /// against the plan at issuance.
+    pub pending_auxiliary_data: Option<Vec<serde_json::Value>>,
     /// §6.5 v2 strong binding: the integrator-supplied identity-match
     /// rule, **sealed in the vault** (it names the subject — the values
     /// the integrator authenticated its own user under). Unsealed only at
@@ -537,6 +543,7 @@ impl MemoryStore {
         id: &SessionId,
         transaction_id_hash: String,
         holder_jwks: Vec<serde_json::Value>,
+        auxiliary_data: Vec<serde_json::Value>,
     ) -> Result<()> {
         let mut inner = self.lock()?;
         let record = inner
@@ -555,6 +562,7 @@ impl MemoryStore {
         }
         record.transaction_id_hash = Some(transaction_id_hash.clone());
         record.pending_holder_jwks = Some(holder_jwks);
+        record.pending_auxiliary_data = Some(auxiliary_data);
         inner.by_transaction.insert(transaction_id_hash, id.clone());
         Ok(())
     }
@@ -873,14 +881,17 @@ pub trait SessionStore: Send + Sync {
 
     /// Deferred issuance (§7.6): arm a transaction on a `pending`
     /// session — the wallet polls `/deferred-credential` with the
-    /// transaction id. The proofs' verified holder JWKs ride the arm (the
-    /// deferred request carries only `transaction_id`, Final §9).
+    /// transaction id. The proofs' verified holder JWKs and the wallet's
+    /// verified to_issuer auxiliary-data entries ride the arm (the
+    /// deferred request carries only `transaction_id`, Final §9; the
+    /// commitments ride the initial request's key proofs — issue #68).
     /// Single-arm: a second arm refuses.
     async fn set_transaction(
         &self,
         id: &SessionId,
         transaction_id_hash: String,
         holder_jwks: Vec<serde_json::Value>,
+        auxiliary_data: Vec<serde_json::Value>,
     ) -> Result<()>;
 
     /// Deferred issuance: consume a pending transaction by its
@@ -1085,8 +1096,9 @@ impl SessionStore for MemoryStore {
         id: &SessionId,
         transaction_id_hash: String,
         holder_jwks: Vec<serde_json::Value>,
+        auxiliary_data: Vec<serde_json::Value>,
     ) -> Result<()> {
-        MemoryStore::set_transaction(self, id, transaction_id_hash, holder_jwks)
+        MemoryStore::set_transaction(self, id, transaction_id_hash, holder_jwks, auxiliary_data)
     }
 
     async fn take_transaction(

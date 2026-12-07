@@ -74,15 +74,21 @@ pub struct SessionEventMessage {
 /// `alg`, `path`, `required` (to_issuer), `encoding`. Validation is
 /// fail-closed at startup: an unknown alg/encoding or an empty path
 /// refuses rather than advertising a plan no wallet can satisfy.
+/// The boot catalog joins the derivation (vc #850's contract, issue
+/// #68): every entry names a claim the credential's type metadata
+/// declares — `required` (to_issuer) is the claim's `mandatory` (they
+/// always agree), an undeclared path refuses, a dc+sd-jwt claim must
+/// be `sd: "always"` outside the builder-written claims with nothing
+/// beneath it, and an mso_mdoc path is `[namespace, element]`.
 pub fn auxiliary_data_plans(
     rulebooks: &std::collections::HashMap<String, crate::config::RulebookCfg>,
+    catalog: &siros_verifier_core::ts11::Catalog,
 ) -> siros_issuer_core::Result<
     std::collections::BTreeMap<String, siros_issuer_core::oid4vci::AuxiliaryDataSupported>,
 > {
     use siros_issuer_core::oid4vci::{AuxiliaryDataSupported, AuxiliaryDataWireEntry};
 
-    let to_wire = |entries: &[crate::config::AuxiliaryEntryCfg],
-                   required: bool|
+    let to_wire = |entries: &[crate::config::AuxiliaryEntryCfg]|
      -> siros_issuer_core::Result<Vec<AuxiliaryDataWireEntry>> {
         let mut out = Vec::new();
         for entry in entries {
@@ -108,9 +114,9 @@ pub fn auxiliary_data_plans(
                 entry_type: "hash_commitment".to_owned(),
                 alg: Some(entry.alg.clone()),
                 path: entry.path.clone(),
-                // to_issuer entries in metadata are required unless the
-                // plan says otherwise; to_wallet entries never are.
-                required,
+                // The plan's `required` resolves per-credential below
+                // (the claim's `mandatory` — they always agree).
+                required: false,
                 encoding: entry.encoding.clone(),
             });
         }
@@ -119,14 +125,57 @@ pub fn auxiliary_data_plans(
 
     let mut plans = std::collections::BTreeMap::new();
     for (name, rulebook) in rulebooks {
-        let plan = AuxiliaryDataSupported {
-            to_wallet: to_wire(&rulebook.auxiliary_data.to_wallet, false)?,
-            to_issuer: to_wire(&rulebook.auxiliary_data.to_issuer, true)?,
+        let mut plan = AuxiliaryDataSupported {
+            to_wallet: to_wire(&rulebook.auxiliary_data.to_wallet)?,
+            to_issuer: to_wire(&rulebook.auxiliary_data.to_issuer)?,
         };
         // A rulebook may govern several credentials — each carries the
         // same plan; ambiguity between rulebooks over one credential is
         // already a startup refusal elsewhere (rulebook validation).
         for credential in &rulebook.credentials {
+            // The placement checks + the required derivation run
+            // against THIS credential's type metadata (vc #850):
+            // every entry names a declared claim; to_issuer's
+            // `required` is the claim's `mandatory`.
+            let resolved =
+                siros_issuer_core::catalog::resolve(catalog, credential).map_err(|e| {
+                    siros_issuer_core::Error::configuration(format!(
+                        "auxiliary_data_supported: the rulebook {name:?} governs credential \
+                         {credential:?} the catalog does not resolve: {e}"
+                    ))
+                })?;
+            let is_sd_jwt = resolved.format == siros_issuer_core::oid4vci::SD_JWT_FORMAT;
+            let to_issuer_paths: Vec<Vec<String>> = rulebook
+                .auxiliary_data
+                .to_issuer
+                .iter()
+                .map(|entry| entry.path.clone())
+                .collect();
+            for entry in plan.to_wallet.iter_mut().chain(plan.to_issuer.iter_mut()) {
+                let claim = claim_at_path(resolved, &entry.path).ok_or_else(|| {
+                    siros_issuer_core::Error::configuration(format!(
+                        "auxiliary_data_supported: the entry path {:?} of rulebook {name:?} \
+                         names no claim the credential {credential:?} declares",
+                        entry.path
+                    ))
+                })?;
+                if is_sd_jwt {
+                    sd_jwt_placement(resolved, name, credential, &entry.path)?;
+                } else if entry.path.len() != 2 {
+                    // mso_mdoc: the commitment rides a namespace element
+                    // (issue #43's carriers).
+                    return Err(siros_issuer_core::Error::configuration(format!(
+                        "auxiliary_data_supported: the mso_mdoc entry path {:?} of rulebook \
+                         {name:?} is not [namespace, element]",
+                        entry.path
+                    )));
+                }
+                // to_issuer: the published `required` IS the claim's
+                // `mandatory` (vc #850: they always agree).
+                if to_issuer_paths.contains(&entry.path) {
+                    entry.required = claim.mandatory;
+                }
+            }
             if plans.insert(credential.clone(), plan.clone()).is_some() {
                 return Err(siros_issuer_core::Error::configuration(format!(
                     "auxiliary_data_supported: two rulebooks govern credential {credential:?} ({name:?} among them)"
@@ -135,6 +184,102 @@ pub fn auxiliary_data_plans(
         }
     }
     Ok(plans)
+}
+
+/// The claim a credential's type metadata declares at an exact path.
+fn claim_at_path<'a>(
+    credential: &'a siros_verifier_core::ts11::CredentialType,
+    path: &[String],
+) -> Option<&'a siros_verifier_core::ts11::ClaimMetadata> {
+    credential.claims.iter().find(|claim| {
+        claim.path.len() == path.len()
+            && claim
+                .path
+                .iter()
+                .zip(path)
+                .all(|(declared, wanted)| declared.as_deref() == Some(wanted.as_str()))
+    })
+}
+
+/// The SD-JWT placement rule (vc #850): an entry's claim must be
+/// declared `sd: "always"` (the commitment rides a disclosure), outside
+/// the claims the SD-JWT builder writes, with nothing declared beneath
+/// it. Refused at startup, never patched up.
+fn sd_jwt_placement(
+    credential: &siros_verifier_core::ts11::CredentialType,
+    rulebook: &str,
+    credential_id: &str,
+    path: &[String],
+) -> siros_issuer_core::Result<()> {
+    use siros_issuer_core::Error;
+    if matches!(
+        path.first().map(String::as_str),
+        Some("iss" | "iat" | "exp" | "vct" | "status" | "cnf")
+    ) {
+        return Err(Error::configuration(format!(
+            "auxiliary_data_supported: the entry path {path:?} of rulebook {rulebook:?} \
+             addresses a claim the SD-JWT builder writes"
+        )));
+    }
+    let sd_always = credential
+        .raw
+        .get("claims")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|claim| {
+            claim.get("sd").and_then(serde_json::Value::as_str) == Some("always")
+                && claim
+                    .get("path")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|declared| {
+                        declared.len() == path.len()
+                            && declared
+                                .iter()
+                                .zip(path)
+                                .all(|(d, w)| d.as_str() == Some(w.as_str()))
+                    })
+        });
+    if !sd_always {
+        return Err(Error::configuration(format!(
+            "auxiliary_data_supported: the claim at {path:?} of credential {credential_id:?} \
+             (rulebook {rulebook:?}) is not declared sd: \"always\" — the commitment must \
+             ride a disclosure"
+        )));
+    }
+    let beneath = credential.claims.iter().any(|claim| {
+        claim.path.len() > path.len()
+            && claim
+                .path
+                .iter()
+                .zip(path)
+                .all(|(d, w)| d.as_deref() == Some(w.as_str()))
+    });
+    if beneath {
+        return Err(Error::configuration(format!(
+            "auxiliary_data_supported: a claim is declared beneath {path:?} of credential \
+             {credential_id:?} (rulebook {rulebook:?})"
+        )));
+    }
+    Ok(())
+}
+
+/// Re-derive a plan's `required` flags against the LIVE catalog
+/// snapshot (the boot plans carry the boot catalog's mandatory; a
+/// refresh that changes a claim's mandatory must not publish a stale
+/// `required`). vc #850: the published `required` and the claim's
+/// `mandatory` always agree.
+pub fn with_live_required(
+    plan: &siros_issuer_core::oid4vci::AuxiliaryDataSupported,
+    credential: &siros_verifier_core::ts11::CredentialType,
+) -> siros_issuer_core::oid4vci::AuxiliaryDataSupported {
+    let mut plan = plan.clone();
+    for entry in &mut plan.to_issuer {
+        if let Some(claim) = claim_at_path(credential, &entry.path) {
+            entry.required = claim.mandatory;
+        }
+    }
+    plan
 }
 
 /// The signed-metadata signer and its x5c chain (DER, leaf first).

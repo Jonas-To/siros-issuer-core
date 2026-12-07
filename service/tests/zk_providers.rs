@@ -67,10 +67,50 @@ fn seed_providers_load_and_fail_closed() {
 /// The `auxiliary_data_supported` plans (§8.3 item 3): a rulebook's plan
 /// maps to the per-configuration metadata member — mechanism only (no
 /// opening/commitment values), to_wallet entries never `required`,
-/// to_issuer entries `required`, and fail-closed validation on
-/// alg/encoding/path.
+/// to_issuer entries `required` (= the claim's `mandatory`, vc #850),
+/// and fail-closed validation on alg/encoding/path and on the entries'
+/// placement (every entry names a declared claim).
 #[test]
 fn auxiliary_data_plans_derive_the_metadata_member() {
+    use siros_verifier_core::ts11::{RegistryDocument, SchemaMeta, SchemaUri};
+
+    // A catalog whose nym_auth document declares ssc and psc: the plan
+    // resolves every entry's claim there (vc #850 — an entry names a
+    // claim the type metadata declares).
+    let schema = SchemaMeta {
+        id: "urn:rulebook:nym".to_owned(),
+        version: "1.0".to_owned(),
+        rulebook_uri: "https://registry.siros.org/rulebooks/nym".to_owned(),
+        attestation_los: "iso_18045_high".to_owned(),
+        binding_type: "key".to_owned(),
+        supported_formats: vec!["mso_mdoc".to_owned()],
+        schema_uris: vec![SchemaUri {
+            format_identifier: "mso_mdoc".to_owned(),
+            uri: "http://127.0.0.1:9/schemas/nym/vctm.json".to_owned(),
+        }],
+    };
+    let body = serde_json::json!({
+        "doctype": "eu.europa.ec.eudi.nym_auth.1",
+        "display": [{"name": "nym", "locale": "en"}],
+        "claims": {
+            "eu.europa.ec.eudi.nym_auth.1": {
+                "ssc": {"mandatory": true,
+                        "display": [{"name": "SSC", "locale": "en"}],
+                        "value_type": "bstr"},
+                "psc": {"mandatory": true,
+                        "display": [{"name": "PSC", "locale": "en"}],
+                        "value_type": "bstr"}
+            }
+        }
+    });
+    let catalog = siros_issuer_core::catalog::build_catalog(vec![RegistryDocument {
+        schema,
+        format: "mso_mdoc".to_owned(),
+        uri: "http://127.0.0.1:9/schemas/nym/vctm.json".to_owned(),
+        body: serde_json::to_vec(&body).unwrap(),
+    }])
+    .unwrap();
+
     let mut rulebooks = HashMap::new();
     rulebooks.insert(
         "nym_auth".to_owned(),
@@ -95,7 +135,7 @@ fn auxiliary_data_plans_derive_the_metadata_member() {
         },
     );
 
-    let plans = siros_issuer_service::api::auxiliary_data_plans(&rulebooks).unwrap();
+    let plans = siros_issuer_service::api::auxiliary_data_plans(&rulebooks, &catalog).unwrap();
     let plan = &plans["eu.europa.ec.eudi.nym_auth.1"];
     assert_eq!(plan.to_wallet.len(), 1);
     assert_eq!(plan.to_issuer.len(), 1);
@@ -105,7 +145,8 @@ fn auxiliary_data_plans_derive_the_metadata_member() {
     assert_eq!(entry.alg.as_deref(), Some("sha-256"));
     assert_eq!(entry.path, vec!["eu.europa.ec.eudi.nym_auth.1", "ssc"]);
     assert!(!entry.required, "to_wallet entries are never required");
-    // to_issuer entries are required in metadata (the wallet must send).
+    // to_issuer's `required` IS the claim's `mandatory` (vc #850: they
+    // always agree — psc is mandatory in the document).
     assert!(plan.to_issuer[0].required);
 
     // Fail-closed: a non-sha-256 alg refuses the plan.
@@ -113,21 +154,34 @@ fn auxiliary_data_plans_derive_the_metadata_member() {
     let mut mutated = bad_alg.get_mut("nym_auth").unwrap().auxiliary_data.clone();
     mutated.to_wallet[0].alg = "sha-512".to_owned();
     bad_alg.get_mut("nym_auth").unwrap().auxiliary_data = mutated;
-    assert!(siros_issuer_service::api::auxiliary_data_plans(&bad_alg).is_err());
+    assert!(siros_issuer_service::api::auxiliary_data_plans(&bad_alg, &catalog).is_err());
 
     // Fail-closed: an unknown encoding refuses.
     let mut bad_enc = rulebooks.clone();
     let mut mutated = bad_enc.get_mut("nym_auth").unwrap().auxiliary_data.clone();
     mutated.to_wallet[0].encoding = Some("base32".to_owned());
     bad_enc.get_mut("nym_auth").unwrap().auxiliary_data = mutated;
-    assert!(siros_issuer_service::api::auxiliary_data_plans(&bad_enc).is_err());
+    assert!(siros_issuer_service::api::auxiliary_data_plans(&bad_enc, &catalog).is_err());
 
     // Fail-closed: an empty path refuses.
     let mut bad_path = rulebooks.clone();
     let mut mutated = bad_path.get_mut("nym_auth").unwrap().auxiliary_data.clone();
     mutated.to_wallet[0].path = Vec::new();
     bad_path.get_mut("nym_auth").unwrap().auxiliary_data = mutated;
-    assert!(siros_issuer_service::api::auxiliary_data_plans(&bad_path).is_err());
+    assert!(siros_issuer_service::api::auxiliary_data_plans(&bad_path, &catalog).is_err());
+
+    // Fail-closed (vc #850, issue #68): an entry whose path names no
+    // declared claim refuses — never a plan for a claim that does not
+    // exist.
+    let mut bad_claim = rulebooks.clone();
+    let mut mutated = bad_claim
+        .get_mut("nym_auth")
+        .unwrap()
+        .auxiliary_data
+        .clone();
+    mutated.to_issuer[0].path = vec!["eu.europa.ec.eudi.nym_auth.1".to_owned(), "nope".to_owned()];
+    bad_claim.get_mut("nym_auth").unwrap().auxiliary_data = mutated;
+    assert!(siros_issuer_service::api::auxiliary_data_plans(&bad_claim, &catalog).is_err());
 }
 
 /// The rule config surface: `[authorization.pre_auth_binding]` parses
