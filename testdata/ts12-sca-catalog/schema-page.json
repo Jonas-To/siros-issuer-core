@@ -1,0 +1,49 @@
+{
+  "data": [
+    {
+      "id": "urn:eudi:sca:attestation:iban:1",
+      "version": "1.0",
+      "rulebookURI": "https://registry.siros.org/rulebooks/sca",
+      "attestationLoS": "iso_18045_high",
+      "bindingType": "key",
+      "supportedFormats": ["dc+sd-jwt"],
+      "schemaURIs": [
+        {
+          "formatIdentifier": "dc+sd-jwt",
+          "uri": "http://127.0.0.1:9/schemas/sca/iban/vctm.json"
+        }
+      ]
+    },
+    {
+      "id": "urn:eudi:sca:attestation:card:1",
+      "version": "1.0",
+      "rulebookURI": "https://registry.siros.org/rulebooks/sca",
+      "attestationLoS": "iso_18045_high",
+      "bindingType": "key",
+      "supportedFormats": ["dc+sd-jwt"],
+      "schemaURIs": [
+        {
+          "formatIdentifier": "dc+sd-jwt",
+          "uri": "http://127.0.0.1:9/schemas/sca/card/vctm.json"
+        }
+      ]
+    },
+    {
+      "id": "urn:eudi:sca:attestation:user:1",
+      "version": "1.0",
+      "rulebookURI": "https://webuildconsortium.eu/sca/sca-user/1.0",
+      "attestationLoS": "iso_18045_high",
+      "bindingType": "key",
+      "supportedFormats": ["dc+sd-jwt"],
+      "schemaURIs": [
+        {
+          "formatIdentifier": "dc+sd-jwt",
+          "uri": "http://127.0.0.1:9/schemas/sca/user/vctm.json"
+        }
+      ]
+    }
+  ],
+  "total": 3,
+  "limit": 3,
+  "offset": 0
+}

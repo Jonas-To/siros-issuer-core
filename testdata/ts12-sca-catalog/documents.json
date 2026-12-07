@@ -1,0 +1,479 @@
+[
+  {
+    "format": "dc+sd-jwt",
+    "uri": "http://127.0.0.1:9/schemas/sca/iban/vctm.json",
+    "body": {
+      "vct": "https://sirosid-gdc-siros-issuer.fly.dev/credentials/sca/iban/1.0",
+      "name": "Example Bank SCA-IBAN Attestation",
+      "extends": "https://webuildconsortium.eu/sca/sca-iban/1.0",
+      "category": "urn:eu:europa:ec:eudi:sua:sca",
+      "display": [
+        {
+          "name": "Example Bank SCA-IBAN Attestation",
+          "locale": "en"
+        }
+      ],
+      "claims": [
+        {
+          "path": [
+            "iban"
+          ],
+          "mandatory": true,
+          "display": [
+            {
+              "name": "IBAN",
+              "locale": "en"
+            }
+          ]
+        },
+        {
+          "path": [
+            "bic"
+          ],
+          "mandatory": true,
+          "display": [
+            {
+              "name": "BIC",
+              "locale": "en"
+            }
+          ]
+        },
+        {
+          "path": [
+            "currency"
+          ],
+          "mandatory": true,
+          "display": [
+            {
+              "name": "Currency",
+              "locale": "en"
+            }
+          ]
+        }
+      ],
+      "transaction_data_types": {
+        "urn:eudi:sca:payment:1": {
+          "schema_uri": "urn:eudi:sca:payment:1",
+          "claims": [
+            {
+              "path": [
+                "payload",
+                "amount"
+              ],
+              "visualisation": 1,
+              "display": [
+                {
+                  "lang": "en-GB",
+                  "label": "Amount",
+                  "description": "Amount of the payment"
+                }
+              ]
+            },
+            {
+              "path": [
+                "payload",
+                "payee",
+                "name"
+              ],
+              "visualisation": 1,
+              "display": [
+                {
+                  "lang": "en-GB",
+                  "label": "Payee",
+                  "description": "Recipient of the payment"
+                }
+              ]
+            }
+          ],
+          "ui_labels": {
+            "affirmative_action_label": [
+              {
+                "lang": "en",
+                "value": "Confirm Payment"
+              }
+            ],
+            "denial_action_label": [
+              {
+                "lang": "en",
+                "value": "Cancel Payment"
+              }
+            ]
+          }
+        },
+        "urn:eudi:sca:login_risk_transaction:1": {
+          "schema_uri": "urn:eudi:sca:login_risk_transaction:1",
+          "claims": [
+            {
+              "path": [
+                "payload",
+                "service"
+              ],
+              "visualisation": 2,
+              "display": [
+                {
+                  "lang": "en-GB",
+                  "label": "Service",
+                  "description": "Service requesting confirmation"
+                }
+              ]
+            },
+            {
+              "path": [
+                "payload",
+                "action"
+              ],
+              "visualisation": 1,
+              "display": [
+                {
+                  "lang": "en-GB",
+                  "label": "Action",
+                  "description": "Action to be confirmed"
+                }
+              ]
+            }
+          ],
+          "ui_labels": {
+            "affirmative_action_label": [
+              {
+                "lang": "en",
+                "value": "Confirm"
+              }
+            ],
+            "denial_action_label": [
+              {
+                "lang": "en",
+                "value": "Cancel"
+              }
+            ]
+          }
+        },
+        "urn:eudi:sca:account_access:1": {
+          "schema_uri": "urn:eudi:sca:account_access:1",
+          "claims": [
+            {
+              "path": [
+                "payload",
+                "aisp",
+                "legal_name"
+              ],
+              "visualisation": 1,
+              "display": [
+                {
+                  "lang": "en-GB",
+                  "label": "Account information service",
+                  "description": "Provider requesting access"
+                }
+              ]
+            },
+            {
+              "path": [
+                "payload",
+                "aisp",
+                "domain_name"
+              ],
+              "visualisation": 2,
+              "display": [
+                {
+                  "lang": "en-GB",
+                  "label": "Domain",
+                  "description": "Provider's domain"
+                }
+              ]
+            },
+            {
+              "path": [
+                "payload",
+                "transaction_id"
+              ],
+              "visualisation": 3,
+              "display": [
+                {
+                  "lang": "en-GB",
+                  "label": "Transaction ID",
+                  "description": "Identifier of the access request"
+                }
+              ]
+            }
+          ],
+          "ui_labels": {
+            "transaction_title": [
+              {
+                "lang": "en",
+                "value": "Account access"
+              }
+            ],
+            "affirmative_action_label": [
+              {
+                "lang": "en",
+                "value": "Grant access"
+              }
+            ],
+            "denial_action_label": [
+              {
+                "lang": "en",
+                "value": "Deny access"
+              }
+            ],
+            "security_hint": [
+              {
+                "lang": "en",
+                "value": "Check the provider before granting access."
+              }
+            ]
+          }
+        },
+        "urn:eudi:sca:emandate:1": {
+          "schema_uri": "urn:eudi:sca:emandate:1",
+          "claims": [
+            {
+              "path": [
+                "payload",
+                "creditor_id"
+              ],
+              "visualisation": 1,
+              "display": [
+                {
+                  "lang": "en-GB",
+                  "label": "Creditor",
+                  "description": "Identifier of the creditor"
+                }
+              ]
+            },
+            {
+              "path": [
+                "payload",
+                "payment_payload",
+                "amount"
+              ],
+              "visualisation": 1,
+              "display": [
+                {
+                  "lang": "en-GB",
+                  "label": "Amount",
+                  "description": "Amount of the first payment"
+                }
+              ]
+            },
+            {
+              "path": [
+                "payload",
+                "purpose"
+              ],
+              "visualisation": 2,
+              "display": [
+                {
+                  "lang": "en-GB",
+                  "label": "Purpose",
+                  "description": "Purpose of the mandate"
+                }
+              ]
+            },
+            {
+              "path": [
+                "payload",
+                "reference_number"
+              ],
+              "visualisation": 3,
+              "display": [
+                {
+                  "lang": "en-GB",
+                  "label": "Reference",
+                  "description": "Mandate reference number"
+                }
+              ]
+            }
+          ],
+          "ui_labels": {
+            "transaction_title": [
+              {
+                "lang": "en",
+                "value": "E-mandate"
+              }
+            ],
+            "affirmative_action_label": [
+              {
+                "lang": "en",
+                "value": "Confirm mandate"
+              }
+            ],
+            "denial_action_label": [
+              {
+                "lang": "en",
+                "value": "Cancel mandate"
+              }
+            ],
+            "security_hint": [
+              {
+                "lang": "en",
+                "value": "Check the mandate details before confirming."
+              }
+            ]
+          }
+        }
+      }
+    }
+  },
+  {
+    "format": "dc+sd-jwt",
+    "uri": "http://127.0.0.1:9/schemas/sca/card/vctm.json",
+    "body": {
+      "vct": "https://sirosid-gdc-siros-issuer.fly.dev/credentials/sca/card/1.0",
+      "name": "Example Bank SCA-Card Attestation",
+      "extends": "https://webuildconsortium.eu/sca/sca-card-dpc/1.0",
+      "category": "urn:eu:europa:ec:eudi:sua:sca",
+      "display": [
+        {
+          "name": "Example Bank SCA-Card Attestation",
+          "locale": "en"
+        }
+      ],
+      "claims": [
+        {
+          "path": [
+            "pan_last_four"
+          ],
+          "mandatory": true,
+          "display": [
+            {
+              "name": "Card number (last four)",
+              "locale": "en"
+            }
+          ]
+        },
+        {
+          "path": [
+            "scheme"
+          ],
+          "mandatory": true,
+          "display": [
+            {
+              "name": "Card scheme",
+              "locale": "en"
+            }
+          ]
+        },
+        {
+          "path": [
+            "currency"
+          ],
+          "mandatory": true,
+          "display": [
+            {
+              "name": "Currency",
+              "locale": "en"
+            }
+          ]
+        }
+      ],
+      "transaction_data_types": {
+        "urn:eudi:sca:payment:1": {
+          "schema_uri": "urn:eudi:sca:payment:1",
+          "claims": [
+            {
+              "path": [
+                "payload",
+                "amount"
+              ],
+              "visualisation": 1,
+              "display": [
+                {
+                  "lang": "en-GB",
+                  "label": "Amount",
+                  "description": "Amount of the payment"
+                }
+              ]
+            },
+            {
+              "path": [
+                "payload",
+                "payee",
+                "name"
+              ],
+              "visualisation": 1,
+              "display": [
+                {
+                  "lang": "en-GB",
+                  "label": "Payee",
+                  "description": "Recipient of the payment"
+                }
+              ]
+            }
+          ],
+          "ui_labels": {
+            "affirmative_action_label": [
+              {
+                "lang": "en",
+                "value": "Confirm Payment"
+              }
+            ],
+            "denial_action_label": [
+              {
+                "lang": "en",
+                "value": "Cancel Payment"
+              }
+            ]
+          }
+        }
+      }
+    }
+  },
+  {
+    "format": "dc+sd-jwt",
+    "uri": "http://127.0.0.1:9/schemas/sca/user/vctm.json",
+    "body": {
+      "vct": "https://sirosid-gdc-siros-issuer.fly.dev/credentials/sca/user/1.0",
+      "name": "Example Bank SCA-User Attestation",
+      "extends": "https://webuildconsortium.eu/sca/sca-user/1.0",
+      "category": "urn:eu:europa:ec:eudi:sua:sca",
+      "transaction_data_types": {
+        "urn:eudi:sca:login_risk_transaction:1": {
+          "schema_uri": "urn:eudi:sca:login_risk_transaction:1",
+          "claims": [
+            {
+              "path": [
+                "payload",
+                "service"
+              ],
+              "visualisation": 2,
+              "display": [
+                {
+                  "lang": "en-GB",
+                  "label": "Service",
+                  "description": "Service requesting confirmation"
+                }
+              ]
+            },
+            {
+              "path": [
+                "payload",
+                "action"
+              ],
+              "visualisation": 1,
+              "display": [
+                {
+                  "lang": "en-GB",
+                  "label": "Action",
+                  "description": "Action to be confirmed"
+                }
+              ]
+            }
+          ],
+          "ui_labels": {
+            "affirmative_action_label": [
+              {
+                "lang": "en",
+                "value": "Confirm"
+              }
+            ],
+            "denial_action_label": [
+              {
+                "lang": "en",
+                "value": "Cancel"
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+]
