@@ -439,6 +439,12 @@ pub fn router(state: AppState) -> axum::Router {
             "/api/v1/issuance/sessions/{id}/preview",
             axum::routing::get(backend::preview_session),
         )
+        // SD-JWT VC §6.3.1 (EC TS12 §4.1.1): the type metadata served AT
+        // the attestation's `vct` URL — the fallback path matches the
+        // catalog's credential vct paths (arbitrary per the deployment's
+        // published documents; no fixed route can name them), serving
+        // the registry document verbatim. Everything unmatched 404s.
+        .fallback(axum::routing::any(wallet::type_metadata))
         .layer(axum::middleware::from_fn_with_state(
             limits.clone(),
             crate::rate_limit::rate_limit_middleware,

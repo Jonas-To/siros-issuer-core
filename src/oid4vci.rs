@@ -174,6 +174,23 @@ pub struct CredentialConfiguration {
     /// stable normative layout yet).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disclosure_policy: Option<DisclosurePolicy>,
+    /// EC TS12 §3: the attestation's `category`, verbatim from the
+    /// published type metadata (the registry document's own member —
+    /// the catalog holds it byte-preserving, validated at load). A
+    /// wallet reads it to identify the credential as an SCA attestation
+    /// and to apply its transaction-data validation; a credential whose
+    /// document declares no category carries no member here (the
+    /// conformance profile is unchanged).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<serde_json::Value>,
+    /// EC TS12 §4.1: the `transaction_data_types` map, verbatim — each
+    /// entry's schema/claims/ui_labels shape is validated at catalog
+    /// load against the wallet's consumer contract, and served here so
+    /// the wallet validates transaction data against the attestation's
+    /// own metadata (SD-JWT VC §6.3.1's type metadata, surfaced on the
+    /// OID4VCI configuration alongside the `vct`-served document).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transaction_data_types: Option<serde_json::Value>,
 }
 
 /// Final §12.2.4 proof type entry: proof_signing_alg_values_supported is
@@ -446,6 +463,12 @@ fn sd_jwt_configuration(
         )]),
         credential_signing_alg_values_supported: serde_json::json!([crate::signer::JWS_ALG]),
         auxiliary_data_supported: auxiliary_data.cloned(),
+        // EC TS12: the SCA members surface verbatim from the published
+        // type metadata (issue #64) — the catalog's load validation
+        // (issue #65/#66) guarantees every shape a wallet refuses never
+        // gets this far.
+        category: credential.raw.get("category").cloned(),
+        transaction_data_types: credential.raw.get("transaction_data_types").cloned(),
     }
 }
 
@@ -500,6 +523,10 @@ fn mdoc_configuration(
         // mdoc signs with COSE algorithm ids: -7 = ES256.
         credential_signing_alg_values_supported: serde_json::json!([-7]),
         auxiliary_data_supported: auxiliary_data.cloned(),
+        // EC TS12 rides the dc+sd-jwt attestations only (TS12 §5.1);
+        // an mdoc document carries neither member.
+        category: None,
+        transaction_data_types: None,
     }
 }
 

@@ -284,6 +284,37 @@ pub async fn sd_jwt_vc_issuer_metadata(State(state): State<AppState>) -> (Status
     )
 }
 
+/// SD-JWT VC §6.3.1 (with EC TS12 §4.1.1): the type metadata at the
+/// attestation's `vct` — the wallet dereferences the `vct` URL to learn
+/// the credential's type semantics (TS12: the SCA `category` and the
+/// `transaction_data_types` the transaction-data validation reads). The
+/// document served is the registry document VERBATIM — the catalog's
+/// byte-preserving load is the guarantee that what the deployment
+/// published is what the wallet gets, the same members the wallet-core
+/// CS-12 vectors hold. The path match is by the `vct` URL's path: the
+/// issuer serves its own vcts, and a request path no catalog credential's
+/// vct names answers the plain 404.
+pub async fn type_metadata(State(state): State<AppState>, uri: axum::http::Uri) -> Response {
+    let path = uri.path();
+    let catalog = state.catalog_snapshot();
+    for credential in &catalog.credentials {
+        let Ok(vct) = url::Url::parse(&credential.identifier) else {
+            continue;
+        };
+        if vct.path() == path {
+            return axum::Json(&credential.raw).into_response();
+        }
+    }
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({
+            "error": "not_found",
+            "message": "no credential type is served at this path"
+        })),
+    )
+        .into_response()
+}
+
 /// The issuer's public signing key(s) (ID1 §11.2.1 `jwks_uri`).
 pub async fn jwks(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
     // The signer interface cannot fail on a healthy key handle; a broken

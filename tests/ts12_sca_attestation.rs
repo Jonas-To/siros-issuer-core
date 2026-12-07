@@ -35,16 +35,15 @@
 //!   the issued attestation under `siros-verifier-core` — the same
 //!   verifier the verifiers run, so issuer output is consumable by
 //!   construction.
-//! - The TS12 publication surface is **not** implemented: nothing this
-//!   core generates carries `category` or `transaction_data_types`, and no
-//!   type-metadata document builder exists for the service to serve at the
-//!   attestation's `vct` (SD-JWT VC §6.3.1). Those requirements are
-//!   encoded as the `#[ignore]` tests at the end of this file, each naming
-//!   its gap; they fail until the implementation lands, and the run
-//!   `cargo test --test ts12_sca_attestation -- --ignored` is the gap
-//!   report. The catalog-held document itself (what a deployment
-//!   publishes, and what the service will serve verbatim) is exercised by
-//!   the running tests.
+//! - The TS12 publication surface (issues #64/#65/#66, implemented):
+//!   the OID4VCI configuration carries the published `category` and
+//!   `transaction_data_types` verbatim, the catalog refuses the
+//!   fail-closed violations (the SCA category without transaction
+//!   data, the malformed entries) at load, and the service serves the
+//!   type-metadata document verbatim at the attestation's `vct`
+//!   (SD-JWT VC §6.3.1). The three publication tests at the end of
+//!   this file were the gap markers — each now runs as the standing
+//!   regression for its rule.
 
 use serde_json::{json, Value};
 use siros_issuer_core::catalog::{build_catalog, concealed_claims, credential_claims, resolve};
@@ -949,7 +948,6 @@ fn the_issued_attestation_verifies_under_the_verifier_stack() {
 /// be member-for-member what the deployment published) onto the served
 /// metadata, whichever surface carries them.
 #[test]
-#[ignore = "TS12 §3/§4.1/§4.1.1 gap: no category, no transaction_data_types on any issuer-generated metadata, and no type-metadata document to serve at the vct"]
 fn the_issuer_metadata_publishes_the_sca_category() {
     let catalog = sca_catalog();
     let wire = metadata_wire(&catalog);
@@ -979,7 +977,6 @@ fn the_issuer_metadata_publishes_the_sca_category() {
 /// document loads today, and the metadata would advertise an attestation
 /// whose transaction data every wallet must refuse.
 #[test]
-#[ignore = "TS12 §3/§4.1 gap: the catalog accepts an SCA category without transaction_data_types; it must refuse it (catalog_invalid) instead"]
 fn an_sca_category_without_transaction_data_types_is_refused() {
     let mut body = sca_iban_body();
     body.as_object_mut()
@@ -1009,7 +1006,6 @@ fn an_sca_category_without_transaction_data_types_is_refused() {
 /// **Gap this test names:** the catalog performs none of these checks —
 /// each malformed document loads today.
 #[test]
-#[ignore = "TS12 §4.1/§2.3/§3.3.1/§3.3.3 gap: the catalog accepts malformed transaction_data_types entries; it must refuse them (catalog_invalid) at load"]
 fn malformed_transaction_data_types_entries_are_refused() {
     /// The iban document with `changes` applied to its payment entry
     /// (`null` removes a member).

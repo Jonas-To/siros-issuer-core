@@ -1,0 +1,93 @@
+[
+  {
+    "format": "dc+sd-jwt",
+    "uri": "http://127.0.0.1:9/schemas/sca/card/vctm.json",
+    "body": {
+      "vct": "https://issuer.bank.example/credentials/sca/card/1.0",
+      "name": "Example Bank SCA-Card Attestation",
+      "extends": "https://webuildconsortium.eu/sca/sca-card-dpc/1.0",
+      "category": "urn:eu:europa:ec:eudi:sua:sca",
+      "display": [
+        {
+          "name": "Example Bank SCA-Card Attestation",
+          "locale": "en"
+        }
+      ],
+      "claims": [
+        {
+          "path": ["pan_last_four"],
+          "mandatory": true,
+          "display": [
+            {
+              "name": "Card number (last four)",
+              "locale": "en"
+            }
+          ]
+        },
+        {
+          "path": ["scheme"],
+          "mandatory": true,
+          "display": [
+            {
+              "name": "Card scheme",
+              "locale": "en"
+            }
+          ]
+        },
+        {
+          "path": ["currency"],
+          "mandatory": true,
+          "display": [
+            {
+              "name": "Currency",
+              "locale": "en"
+            }
+          ]
+        }
+      ],
+      "transaction_data_types": {
+        "urn:eudi:sca:payment:1": {
+          "schema_uri": "urn:eudi:sca:payment:1",
+          "claims": [
+            {
+              "path": ["payload", "amount"],
+              "visualisation": 1,
+              "display": [
+                {
+                  "lang": "en-GB",
+                  "label": "Amount",
+                  "description": "Amount of the payment"
+                }
+              ]
+            },
+            {
+              "path": ["payload", "payee", "name"],
+              "visualisation": 1,
+              "display": [
+                {
+                  "lang": "en-GB",
+                  "label": "Payee",
+                  "description": "Recipient of the payment"
+                }
+              ]
+            }
+          ],
+          "ui_labels": {
+            "affirmative_action_label": [
+              {
+                "lang": "en",
+                "value": "Confirm Payment"
+              }
+            ],
+            "denial_action_label": [
+              {
+                "lang": "en",
+                "value": "Cancel Payment"
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+]

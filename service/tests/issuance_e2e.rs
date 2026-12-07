@@ -3386,6 +3386,94 @@ async fn signed_metadata_content_negotiation_round_trips() {
     );
 }
 
+/// SD-JWT VC §6.3.1 (with EC TS12 §4.1.1): the type metadata served AT
+/// the attestation's `vct` URL — the path a wallet dereferences to
+/// learn the credential's type semantics (the SCA `category` and the
+/// `transaction_data_types` its transaction-data validation reads).
+/// The document is the registry document VERBATIM (the CS-12 §7.2 wire
+/// shapes, member for member), and a path no vct names answers the
+/// plain 404. The catalog's load validation (issues #65/#66) is the
+/// gate: the shapes this test serves are the ones a wallet accepts.
+#[tokio::test]
+async fn the_type_metadata_document_is_served_at_the_vct() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../testdata/ts12-sca")
+        .display()
+        .to_string();
+    let config = Config::from_toml_str(&format!(
+        r#"
+[issuer]
+url = "http://127.0.0.1:8080"
+response_encryption_required = false
+
+[catalog]
+static_dir = "{dir}"
+refresh_seconds = 0
+"#
+    ))
+    .expect("the SCA catalog config parses");
+    let (signer, private) = test_signer();
+    let public = siros_issuer_core::signer::Signer::public_jwk(&signer).expect("public jwk");
+    let cert_chain = signer_cert_chain(&private);
+    let service = spawn_service_with_config(
+        config,
+        Arc::new(PermitPdp),
+        x_allocator(),
+        Arc::new(signer),
+        public,
+        cert_chain,
+        false,
+        None,
+        siros_issuer_service::config::PreAuthorizedClientAuth::Required,
+        None,
+        None,
+        suite_client_registry(),
+        None,
+    )
+    .await;
+    let client = reqwest::Client::new();
+
+    // The vct's path serves the registry document verbatim: the
+    // category (TS12 §3) and the payment transaction data type's
+    // §7.2 wire shape — the same members the wallet-core vectors hold.
+    let document: Value = client
+        .get(format!("{}/credentials/sca/card/1.0", service.base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        document["vct"], "https://issuer.bank.example/credentials/sca/card/1.0",
+        "the document is the vct's own type metadata"
+    );
+    assert_eq!(
+        document["category"], "urn:eu:europa:ec:eudi:sua:sca",
+        "the SCA category rides the served document (TS12 §3)"
+    );
+    assert_eq!(
+        document["transaction_data_types"]["urn:eudi:sca:payment:1"]["schema_uri"],
+        "urn:eudi:sca:payment:1",
+        "the payment type names its own built-in schema (TS12 §4.3)"
+    );
+    assert_eq!(
+        document["transaction_data_types"]["urn:eudi:sca:payment:1"]["ui_labels"]
+            ["affirmative_action_label"][0]["value"],
+        "Confirm Payment",
+        "the CS-12 §7.2 ui_labels ride verbatim"
+    );
+
+    // A path no vct names answers the plain 404.
+    let status = client
+        .get(format!("{}/no/such/path", service.base))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
+}
+
 /// Fetch the signed metadata and return its decoded JOSE header.
 async fn signed_metadata_header(base: &str) -> Value {
     let jws = jjs_text(

@@ -1,0 +1,21 @@
+{
+  "data": [
+    {
+      "id": "urn:eudi:sca:attestation:card:1",
+      "version": "1.0",
+      "rulebookURI": "https://registry.siros.org/rulebooks/sca",
+      "attestationLoS": "iso_18045_high",
+      "bindingType": "key",
+      "supportedFormats": ["dc+sd-jwt"],
+      "schemaURIs": [
+        {
+          "formatIdentifier": "dc+sd-jwt",
+          "uri": "http://127.0.0.1:9/schemas/sca/card/vctm.json"
+        }
+      ]
+    }
+  ],
+  "total": 1,
+  "limit": 1,
+  "offset": 0
+}

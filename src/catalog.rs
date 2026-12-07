@@ -23,6 +23,7 @@ pub fn build_catalog(documents: Vec<RegistryDocument>) -> Result<Catalog> {
     for credential in &catalog.credentials {
         array_claims_declared(credential)?;
         never_disclosable(credential)?;
+        ts12_validation(credential)?;
     }
     check_identifier_collisions(&catalog)?;
     Ok(catalog)
@@ -523,4 +524,180 @@ pub fn commitment_claim_form(
             "the catalog element declares no value_type — a commitment claim's encoding would be a guess",
         )),
     }
+}
+
+// ─── TS12: the SCA attestation members, fail-closed at load ───────────────
+//
+// EC TS12 v1.0.1 (strong customer authentication for payments): the
+// `category` member marks a credential as an SCA attestation and the
+// `transaction_data_types` map carries the payloads a wallet validates
+// transaction data against. Both ride the published type-metadata
+// document verbatim (the catalog's byte-preserving load), and BOTH are
+// the consumer contract — the wallet's transaction-data reader
+// (siros-wallet-core's ts12 source, replicated in
+// tests/ts12_sca_attestation.rs's checker) refuses every malformed shape
+// below, so the catalog refuses them at load: never publish metadata no
+// wallet accepts (AGENTS: the catalog is authoritative and
+// fail-closed).
+
+/// The SCA category (TS12 §3): the member a wallet reads to decide its
+/// transaction-data validation applies.
+pub const SCA_CATEGORY: &str = "urn:eu:europa:ec:eudi:sua:sca";
+
+/// The TS12 members of one credential's type metadata, validated at
+/// load (issue #65: the SCA category without transaction data; issue
+/// #66: the malformed-entry rules).
+fn ts12_validation(credential: &CredentialType) -> Result<()> {
+    use serde_json::Value;
+
+    let refuse =
+        |message: String| Error::catalog_invalid(format!("{}: {message}", credential.identifier));
+    let raw = &credential.raw;
+
+    // TS12 §3/§4.1: the SCA category promises transaction data — a
+    // wallet that reads the category applies its transaction-data
+    // validation, which an attestation without `transaction_data_types`
+    // cannot pass (the wallet reader faults it
+    // `type_metadata_malformed`).
+    if raw.get("category").and_then(Value::as_str) == Some(SCA_CATEGORY) {
+        match raw.get("transaction_data_types") {
+            Some(Value::Object(map)) if !map.is_empty() => {}
+            _ => {
+                return Err(refuse(
+                    "the SCA category without transaction_data_types (TS12 §3/§4.1) — \
+                     a wallet cannot validate its transaction data"
+                        .to_owned(),
+                ))
+            }
+        }
+    }
+
+    // TS12 §4.1/§2.3/§3.3.1/§3.3.3: the entries themselves, wherever
+    // the member appears — the shape is the consumer contract, not the
+    // category's.
+    if let Some(Value::Object(types)) = raw.get("transaction_data_types") {
+        for (name, entry) in types {
+            ts12_transaction_entry(name, entry).map_err(refuse)?;
+        }
+    }
+    Ok(())
+}
+
+/// One `transaction_data_types` entry against TS12 §4.1 (with §2.3,
+/// §3.3.1, §3.3.3) — the same rules the wallet's reader enforces at
+/// consumption time; here they refuse at load instead.
+fn ts12_transaction_entry(
+    name: &str,
+    entry: &serde_json::Value,
+) -> std::result::Result<(), String> {
+    use serde_json::Value;
+
+    // TS12 §4.1: exactly one of each member and its `_uri` form.
+    let exactly_one = |member: &str| -> std::result::Result<&Value, String> {
+        let member_uri = format!("{member}_uri");
+        match (entry.get(member), entry.get(member_uri.as_str())) {
+            (Some(value), None) | (None, Some(value)) => Ok(value),
+            (Some(_), Some(_)) => Err(format!(
+                "{name}: {member} and {member}_uri are both present (TS12 §4.1: exactly one)"
+            )),
+            (None, None) => Err(format!(
+                "{name}: neither {member} nor {member}_uri (TS12 §4.1: exactly one)"
+            )),
+        }
+    };
+    let schema = exactly_one("schema")?;
+    let claims = exactly_one("claims")?;
+    let labels = exactly_one("ui_labels")?;
+
+    // TS12 §4.3: a type's schema is named by its own identifier — the
+    // built-in schema the wallet resolves and does not fetch. An
+    // embedded JSON Schema object refuses here too: `schema` names a
+    // schema, it is not one.
+    if schema.as_str() != Some(name) {
+        return Err(format!(
+            "{name}: the schema must name the type itself (TS12 §4.3) — got {}",
+            serde_json::json!(schema)
+        ));
+    }
+
+    // TS12 §2.3/§3.3.1/§3.3.2: claim metadata with payload-rooted
+    // paths, visualisation levels, localized display labels.
+    let Some(claims) = claims.as_array().filter(|claims| !claims.is_empty()) else {
+        return Err(format!(
+            "{name}: claims is not a non-empty array (TS12 §2.3)"
+        ));
+    };
+    for claim in claims {
+        let Some(path) = claim.get("path").and_then(Value::as_array) else {
+            return Err(format!("{name}: a claim carries no path (TS12 §2.3)"));
+        };
+        if path.first().and_then(Value::as_str) != Some("payload") {
+            return Err(format!(
+                "{name}: a claim path is not rooted at payload (TS12 §2.3): {}",
+                serde_json::json!(path)
+            ));
+        }
+        if path.len() < 2 {
+            return Err(format!(
+                "{name}: a claim path names no claim (TS12 §2.3): {}",
+                serde_json::json!(path)
+            ));
+        }
+        match claim.get("visualisation").and_then(Value::as_i64) {
+            Some(level) if (1..=4).contains(&level) => {}
+            _ => {
+                return Err(format!(
+                    "{name}: visualisation {} outside TS12 §3.3.1's levels 1-4",
+                    serde_json::json!(claim.get("visualisation"))
+                ))
+            }
+        }
+        let Some(display) = claim.get("display").and_then(Value::as_array) else {
+            return Err(format!("{name}: a claim carries no display localisation"));
+        };
+        if display.is_empty() {
+            return Err(format!("{name}: a claim's display is empty"));
+        }
+        for localization in display {
+            let tagged = matches!(
+                (localization.get("lang"), localization.get("locale")),
+                (Some(_), None) | (None, Some(_))
+            );
+            if !tagged {
+                return Err(format!(
+                    "{name}: a display entry carries no language tag (TS12 §2.3, SD-JWT VC §9.2)"
+                ));
+            }
+            if !localization.get("label").is_some_and(Value::is_string) {
+                return Err(format!("{name}: a display entry carries no label"));
+            }
+        }
+    }
+
+    // TS12 §3.3.3: the UI elements catalogue — the affirmative label is
+    // the member the wallet refuses to go without; each entry is a
+    // `{lang, value}` localisation.
+    let Some(labels) = labels.as_object() else {
+        return Err(format!("{name}: ui_labels is not an object (TS12 §3.3.3)"));
+    };
+    if !labels.contains_key("affirmative_action_label") {
+        return Err(format!(
+            "{name}: no affirmative_action_label (TS12 §3.3.3) — the wallet refuses the transaction"
+        ));
+    }
+    for (key, catalogue) in labels {
+        let Some(entries) = catalogue.as_array().filter(|e| !e.is_empty()) else {
+            return Err(format!("{name}: ui label {key} is not a non-empty array"));
+        };
+        for entry in entries {
+            if !entry.get("lang").and_then(Value::as_str).is_some()
+                || !entry.get("value").and_then(Value::as_str).is_some()
+            {
+                return Err(format!(
+                    "{name}: a ui label {key} entry is not {{lang, value}}"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
