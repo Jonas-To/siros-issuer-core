@@ -185,6 +185,30 @@ pub struct AuxiliaryEntryCfg {
     /// How the commitment is encoded in the document claim.
     #[serde(default)]
     pub encoding: Option<String>,
+    /// `unique` (vc #854/siros-vc PR #19, issue #69): the commitment is
+    /// unique per key value — `key` lists the credential claims that
+    /// key the record (none = one commitment per entry across all
+    /// subjects; one claim; or several). The issuer reserves the first
+    /// commitment per key value as the last step before signing, keeps
+    /// the record once the credential issues (all-or-none per
+    /// credential; a failed issuance records nothing), and refuses a
+    /// different commitment for a recorded value —
+    /// `auxiliary_data_conflict` on a to_issuer entry,
+    /// `credential_request_denied` on a to_wallet entry.
+    #[serde(default)]
+    pub unique: Option<UniqueCfg>,
+}
+
+/// The uniqueness key of an entry (vc #854's `unique`): the credential
+/// claims whose values key the record.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UniqueCfg {
+    /// The key claims' paths, in order (none = a single record for the
+    /// entry). Each names a declared claim; the entry's own path must
+    /// not appear among them.
+    #[serde(default)]
+    pub key: Vec<Vec<String>>,
 }
 
 /// How a to_wallet opening is derived (vc `OpeningArgs`).

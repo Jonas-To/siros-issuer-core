@@ -137,10 +137,27 @@ pub async fn create_session(
     state.pdp.permit(&query).await.map_err(api_error)?;
 
     // Schema gate: every mandatory catalog claim must be present (§6.2 —
-    // before the offer is minted, never after the wallet redeems).
+    // before the offer is minted, never after the wallet redeem).
+    // A to_issuer auxiliary-data carrier is EXEMPT: its value comes from
+    // the wallet's key proofs, not the subject (issue #68 — the
+    // mandatory demand is enforced there, as the plan's `required`).
     let subject = body.get("subject").cloned().unwrap_or_else(|| json!({}));
+    let to_issuer_paths: Vec<Vec<String>> = state
+        .auxiliary_data_plans
+        .get(
+            &body["credential"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_default(),
+        )
+        .map(|plan| plan.to_issuer.iter().map(|e| e.path.clone()).collect())
+        .unwrap_or_default();
     for claim in &credential.claims {
         if !claim.mandatory {
+            continue;
+        }
+        let flat: Vec<String> = claim.path.iter().flatten().cloned().collect();
+        if to_issuer_paths.contains(&flat) {
             continue;
         }
         let mut cursor = &subject;
@@ -376,8 +393,19 @@ pub async fn complete_authorization(
     state.pdp.permit(&query).await.map_err(api_error)?;
 
     let subject = body.get("subject").cloned().unwrap_or_else(|| json!({}));
+    // The to_issuer carriers are exempt here too (issue #68): their
+    // value comes from the wallet's key proofs.
+    let to_issuer_paths: Vec<Vec<String>> = state
+        .auxiliary_data_plans
+        .get(&record.credential_configuration_id)
+        .map(|plan| plan.to_issuer.iter().map(|e| e.path.clone()).collect())
+        .unwrap_or_default();
     for claim in &credential.claims {
         if !claim.mandatory {
+            continue;
+        }
+        let flat: Vec<String> = claim.path.iter().flatten().cloned().collect();
+        if to_issuer_paths.contains(&flat) {
             continue;
         }
         let mut cursor = &subject;
@@ -631,4 +659,186 @@ pub async fn preview_session(
             "mandatory": claim.mandatory,
         })).collect::<Vec<_>>(),
     })))
+}
+
+/// The shared body of the auxiliary-data operator endpoints (issue #69
+/// / vc #854): the credential, the entry's path, and the key values as
+/// the exact text the credential carries — the same derivation the
+/// issuance keyed the record with.
+async fn commitment_key_from(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: &Value,
+) -> HandlerResult<String> {
+    let identity = bearer(headers, state).map_err(api_error)?;
+    let credential_id = body
+        .get("credential")
+        .and_then(Value::as_str)
+        .ok_or_else(|| Error::invalid_input("credential is required"))
+        .map_err(api_error)?;
+    let entry: Vec<String> = body
+        .get("entry")
+        .and_then(Value::as_array)
+        .map(|path| {
+            path.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .ok_or_else(|| Error::invalid_input("entry (the path array) is required"))
+        .map_err(api_error)?;
+    // The rulebook that governs the credential must configure the
+    // entry — the lookup answers about a real unique entry only.
+    let Some((_, rulebook)) = state.rulebook_for(credential_id) else {
+        return Err(api_error(Error::configuration(
+            "the credential carries no rulebook (no unique entries)",
+        )));
+    };
+    let config_entry = rulebook
+        .auxiliary_data
+        .to_wallet
+        .iter()
+        .chain(rulebook.auxiliary_data.to_issuer.iter())
+        .find(|configured| configured.path == entry)
+        .ok_or_else(|| Error::invalid_input(format!("no auxiliary-data entry at {entry:?}")))
+        .map_err(api_error)?;
+    let Some(unique) = &config_entry.unique else {
+        return Err(api_error(Error::invalid_input(format!(
+            "the entry {entry:?} is not unique (nothing recorded)"
+        ))));
+    };
+    // The key values, as the exact text the credential carries — the
+    // values AT the key paths (a derived part's value: the padded
+    // standard base64 of its bytes, read off the credential).
+    let key_paths = unique.key.clone();
+    let mut values = Vec::new();
+    if !key_paths.is_empty() {
+        let given = body
+            .get("key_values")
+            .and_then(Value::as_array)
+            .ok_or_else(|| Error::invalid_input("key_values (one per key part) is required"))
+            .map_err(api_error)?;
+        if given.len() != key_paths.len() {
+            return Err(api_error(Error::invalid_input(format!(
+                "key_values: one per key part ({}), {} given",
+                key_paths.len(),
+                given.len()
+            ))));
+        }
+        for value in given {
+            values.push(
+                value
+                    .as_str()
+                    .ok_or_else(|| Error::invalid_input("a key value is not text"))
+                    .map_err(api_error)?
+                    .to_owned(),
+            );
+        }
+    }
+    let key_hash = crate::commitments::key_hash(&entry, &key_paths, &values).map_err(api_error)?;
+    // Trust: the integrator must be permitted for the credential whose
+    // commitments it inspects — the same trust shape the session API
+    // holds (an operator unauthorized for the type never reads its
+    // records).
+    let catalog = state.catalog_snapshot();
+    let credential =
+        siros_issuer_core::catalog::resolve(&catalog, credential_id).map_err(api_error)?;
+    let query = siros_issuer_core::trust::IssuanceTrustQuery::new(
+        identity.subject_id.clone(),
+        Vec::new(),
+        identity.jwk.clone(),
+        credential.identifier.clone(),
+        None,
+    );
+    state.pdp.permit(&query).await.map_err(api_error)?;
+    Ok(key_hash)
+}
+
+/// `POST /api/v1/auxiliary_data/lookup` (issue #69 / vc #854): when was
+/// the commitment of a key value recorded? The operator's find — the
+/// answer carries the recorded commitment's hash and the time.
+pub async fn auxiliary_data_lookup(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> HandlerResult<Json<Value>> {
+    let key_hash = commitment_key_from(&state, &headers, &body).await?;
+    let found = state
+        .commitments
+        .lookup(&key_hash)
+        .await
+        .map_err(api_error)?;
+    match found {
+        Some(recorded) => Ok(Json(json!({
+            "recorded": true,
+            "commitment_sha256": {
+                "digest": recorded.commitment.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            },
+            "at": recorded.at,
+        }))),
+        None => Ok(Json(json!({ "recorded": false }))),
+    }
+}
+
+/// `POST /api/v1/auxiliary_data/reset` (issue #69 / vc #854): remove
+/// the record — the evidence reference rides the audit, and a reset a
+/// concurrent reset beat answers 404 (its audit row stays on the
+/// platform side; here the audit line records the operator, the
+/// evidence and the removed commitment's hash).
+pub async fn auxiliary_data_reset(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> HandlerResult<(StatusCode, Json<Value>)> {
+    let identity = bearer(&headers, &state).map_err(api_error)?;
+    let evidence = body
+        .get("evidence")
+        .and_then(Value::as_str)
+        .ok_or_else(|| Error::invalid_input("evidence (the case reference) is required"))
+        .map_err(api_error)?
+        .to_owned();
+    let key_hash = commitment_key_from(&state, &headers, &body).await?;
+    let recorded = state
+        .commitments
+        .lookup(&key_hash)
+        .await
+        .map_err(api_error)?;
+    let removed = state
+        .commitments
+        .reset(&key_hash)
+        .await
+        .map_err(api_error)?;
+    if !removed {
+        return Ok((
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "reset": false,
+                "message": "no commitment recorded (or a concurrent reset removed it)",
+            })),
+        ));
+    }
+    // The audit: the operator (the asserting key's subject id), the
+    // evidence reference, and the removed commitment's SHA-256.
+    let digest = recorded
+        .map(|r| {
+            r.commitment
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        })
+        .unwrap_or_default();
+    tracing::info!(
+        operator = %identity.subject_id,
+        evidence = %evidence,
+        key_hash = %key_hash,
+        commitment_sha256 = %digest,
+        "unique commitment reset"
+    );
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "reset": true,
+            "commitment_sha256": digest,
+        })),
+    ))
 }

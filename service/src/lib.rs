@@ -5,6 +5,7 @@
 pub mod api;
 pub mod auth;
 pub mod client_auth;
+pub mod commitments;
 pub mod concurrency;
 pub mod config;
 pub mod credentials;

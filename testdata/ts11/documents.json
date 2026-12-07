@@ -197,7 +197,7 @@
             "value_type": "bstr"
           },
           "psc": {
-            "mandatory": false,
+            "mandatory": true,
             "display": [
               {
                 "name": "PSC commitment",

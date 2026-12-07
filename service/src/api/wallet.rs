@@ -76,6 +76,11 @@ fn credential_err(state: &AppState, error: &Error) -> Response {
     // stub always answers, so no negative test ever sees this arm.
     let (status, vci_code) = match error.code {
         code::INVALID_PROOF => (StatusCode::BAD_REQUEST, "invalid_proof"),
+        // The unique-commitment conflicts (issue #69 / vc #854): the
+        // extension's own answer on a to_issuer entry, and the
+        // §8.3.1.2 answer on a to_wallet one.
+        code::AUXILIARY_DATA_CONFLICT => (StatusCode::BAD_REQUEST, "auxiliary_data_conflict"),
+        code::CREDENTIAL_REQUEST_DENIED => (StatusCode::BAD_REQUEST, "credential_request_denied"),
         code::INVALID_NONCE => (StatusCode::BAD_REQUEST, "invalid_nonce"),
         code::UNSUPPORTED_CREDENTIAL => {
             (StatusCode::BAD_REQUEST, "unknown_credential_configuration")
@@ -924,6 +929,137 @@ fn decrypt_jwt_request(
             None => Err(err(first)),
         },
     }
+}
+
+/// The reservation of a credential's unique entries (issue #69 / vc
+/// #854): each `unique` entry's commitment keyed by its key claims'
+/// values from the subject — the exact values the credential carries
+/// (vc: the key is the SHA-256 of the key and its values). Returns the
+/// reservation plus the per-row direction, so a conflict answers by
+/// the entry that refused: `auxiliary_data_conflict` on a to_issuer
+/// entry, `credential_request_denied` on a to_wallet entry.
+#[allow(clippy::type_complexity)]
+fn unique_reservation(
+    rulebook: &crate::config::RulebookCfg,
+    subject: &serde_json::Value,
+    to_wallet: &[DerivedCommitment],
+    to_issuer_matched: &[(&siros_issuer_core::zk::AuxiliaryDataEntry, Vec<u8>)],
+    now: i64,
+) -> siros_issuer_core::Result<
+    Option<(
+        crate::commitments::Reservation,
+        Vec<(String, bool)>, // key hash → is to_issuer
+    )>,
+> {
+    use crate::commitments::{key_hash, CommitmentRow, Reservation};
+
+    // The flattened subject claims (the derivation vocabulary's
+    // flattening — mdoc namespaces merge, sd-jwt claims are flat).
+    let mut claims: std::collections::BTreeMap<String, serde_json::Value> =
+        std::collections::BTreeMap::new();
+    for (key, value) in subject.as_object().into_iter().flatten() {
+        if let Some(nested) = value.as_object() {
+            for (name, nested_value) in nested {
+                claims.insert(name.clone(), nested_value.clone());
+            }
+        } else {
+            claims.insert(key.clone(), value.clone());
+        }
+    }
+    // A key value resolves in order: the wallet's matched to_issuer
+    // commitments, the derived to_wallet commitments (the key may be a
+    // commitment itself — the demo posture: psc unique per ssc, where
+    // ssc is the derived seed commitment; vc: "bytes in padded
+    // standard base64"), then the session subject's claims (mdoc key
+    // paths resolve through the namespace; sd-jwt paths are flat).
+    let key_values = |paths: &[Vec<String>]| -> siros_issuer_core::Result<Vec<String>> {
+        paths
+            .iter()
+            .map(|path| {
+                if let Some((_, bytes)) = to_issuer_matched.iter().find(|(e, _)| &e.path == path) {
+                    return siros_issuer_core::zk::encode_commitment("base64", bytes);
+                }
+                if let Some(derived) = to_wallet.iter().find(|d| &d.entry.path == path) {
+                    return siros_issuer_core::zk::encode_commitment("base64", &derived.bytes);
+                }
+                let value = match path.as_slice() {
+                    [namespace, element] => subject
+                        .get(namespace)
+                        .and_then(|ns| ns.get(element))
+                        .or_else(|| claims.get(element)),
+                    [flat] => claims.get(flat),
+                    _ => None,
+                };
+                let value = value.ok_or_else(|| {
+                    siros_issuer_core::Error::invalid_input(format!(
+                        "the unique key claim {path:?} is absent from the session subject"
+                    ))
+                })?;
+                Ok(crate::commitments::value_key_text(value))
+            })
+            .collect()
+    };
+
+    let mut rows = Vec::new();
+    let mut directions = Vec::new(); // (key hash, is to_issuer)
+                                     // to_wallet: the derived commitments.
+    for entry in &rulebook.auxiliary_data.to_wallet {
+        let Some(unique) = &entry.unique else {
+            continue;
+        };
+        let Some(derived) = to_wallet.iter().find(|d| d.entry.path == entry.path) else {
+            continue;
+        };
+        let key_paths: Vec<Vec<String>> = unique.key.clone();
+        let empty: Vec<String> = Vec::new();
+        let values = if key_paths.is_empty() {
+            empty
+        } else {
+            key_values(&key_paths)?
+        };
+        let hash = key_hash(&entry.path, &key_paths, &values)?;
+        rows.push(CommitmentRow {
+            key_hash: hash.clone(),
+            commitment: derived.bytes.clone(),
+        });
+        directions.push((hash, false));
+    }
+    // to_issuer: the wallet's matched commitments.
+    for entry in &rulebook.auxiliary_data.to_issuer {
+        let Some(unique) = &entry.unique else {
+            continue;
+        };
+        let Some((_, commitment)) = to_issuer_matched
+            .iter()
+            .find(|(matched, _)| matched.path == entry.path)
+        else {
+            continue;
+        };
+        let key_paths: Vec<Vec<String>> = unique.key.clone();
+        let empty: Vec<String> = Vec::new();
+        let values = if key_paths.is_empty() {
+            empty
+        } else {
+            key_values(&key_paths)?
+        };
+        let hash = key_hash(&entry.path, &key_paths, &values)?;
+        rows.push(CommitmentRow {
+            key_hash: hash.clone(),
+            commitment: commitment.clone(),
+        });
+        directions.push((hash, true));
+    }
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let _ = now;
+    Ok(Some((
+        Reservation {
+            id: crate::commitments::fresh_reservation_id(),
+            rows,
+        },
+        directions,
+    )))
 }
 
 /// The wallet's `auxiliary_data` entries from the request's key proofs
@@ -2185,6 +2321,39 @@ async fn issue_sdjwt_entry(
     // header and the signing key come from the same snapshot — the
     // credential it signs is whole, never a mixed-set signature.
     let signing = state.signing_snapshot();
+    // The unique-entry reservation (issue #69 / vc #854): the LAST step
+    // before signing. A conflict answers by the entry's direction;
+    // the record keeps once the credential is signed, and a signing
+    // failure releases it (a failed issuance records nothing).
+    let reservation = match state.rulebook_for(&record.credential_configuration_id) {
+        Some((_, rulebook)) => unique_reservation(rulebook, subject, &[], &matched, now)
+            .map_err(|e| credential_err(state, &e))?,
+        None => None,
+    };
+    if let Some((reservation, directions)) = &reservation {
+        if let Some(conflict) = state
+            .commitments
+            .reserve(reservation, now)
+            .await
+            .map_err(|e| credential_err(state, &e))?
+        {
+            let is_to_issuer = directions
+                .iter()
+                .find(|(hash, _)| hash == &conflict.key_hash)
+                .map(|(_, to_issuer)| *to_issuer)
+                .unwrap_or(true);
+            let answer = if is_to_issuer {
+                Error::auxiliary_data_conflict(
+                    "auxiliary_data: a different commitment is recorded for this key value",
+                )
+            } else {
+                Error::credential_request_denied(
+                    "auxiliary_data: a different commitment is recorded for this key value",
+                )
+            };
+            return Err(credential_err(state, &answer));
+        }
+    }
     let spec = IssueSpec {
         claims,
         conceal,
@@ -2200,8 +2369,26 @@ async fn issue_sdjwt_entry(
         x5c_der: signing.credential_chain.clone(),
         typ: "dc+sd-jwt",
     };
-    let issued =
-        issue(signing.credential.as_ref(), &spec).map_err(|e| credential_err(state, &e))?;
+    let issued = match issue(signing.credential.as_ref(), &spec) {
+        Ok(issued) => issued,
+        Err(e) => {
+            // A failed issuance records nothing (vc #854): release
+            // every row the reservation took.
+            if let Some((reservation, _)) = &reservation {
+                let _ = state.commitments.release(reservation).await;
+            }
+            return Err(credential_err(state, &e));
+        }
+    };
+    // The record keeps once the credential is signed (the rows stay
+    // once kept; a keep a cancelled request cannot stop).
+    if let Some((reservation, _)) = &reservation {
+        state
+            .commitments
+            .keep(reservation)
+            .await
+            .map_err(|e| credential_err(state, &e))?;
+    }
 
     // Record allocation and the Issued transition.
     state
@@ -2463,14 +2650,68 @@ async fn issue_mdoc_entries(
         state.credential_validity_seconds,
         time_bucket_secs.max(1),
     );
-    let issuer_signed = builder
-        .build(
-            signing.credential.as_ref(),
-            &device_key,
-            &signing.credential_chain,
-            validity,
-        )
-        .map_err(|e| credential_err(state, &e))?;
+    // The unique-entry reservation (issue #69 / vc #854): the LAST step
+    // before signing — both directions (the derived to_wallet
+    // commitments and the wallet's matched to_issuer commitments).
+    // A conflict answers by the entry's direction; the record keeps
+    // once the credential is signed, and a signing failure releases
+    // it (a failed issuance records nothing).
+    let reservation = match state.rulebook_for(&record.credential_configuration_id) {
+        Some((_, rulebook)) => {
+            unique_reservation(rulebook, &subject, &to_wallet_entries, &matched, now)
+                .map_err(|e| credential_err(state, &e))?
+        }
+        None => None,
+    };
+    if let Some((reservation, directions)) = &reservation {
+        if let Some(conflict) = state
+            .commitments
+            .reserve(reservation, now)
+            .await
+            .map_err(|e| credential_err(state, &e))?
+        {
+            let is_to_issuer = directions
+                .iter()
+                .find(|(hash, _)| hash == &conflict.key_hash)
+                .map(|(_, to_issuer)| *to_issuer)
+                .unwrap_or(true);
+            let answer = if is_to_issuer {
+                Error::auxiliary_data_conflict(
+                    "auxiliary_data: a different commitment is recorded for this key value",
+                )
+            } else {
+                Error::credential_request_denied(
+                    "auxiliary_data: a different commitment is recorded for this key value",
+                )
+            };
+            return Err(credential_err(state, &answer));
+        }
+    }
+    let issuer_signed = match builder.build(
+        signing.credential.as_ref(),
+        &device_key,
+        &signing.credential_chain,
+        validity,
+    ) {
+        Ok(signed) => signed,
+        Err(e) => {
+            // A failed issuance records nothing (vc #854): release
+            // every row the reservation took.
+            if let Some((reservation, _)) = &reservation {
+                let _ = state.commitments.release(reservation).await;
+            }
+            return Err(credential_err(state, &e));
+        }
+    };
+    // The record keeps once the credential is signed (the rows stay
+    // once kept; a keep a cancelled request cannot stop).
+    if let Some((reservation, _)) = &reservation {
+        state
+            .commitments
+            .keep(reservation)
+            .await
+            .map_err(|e| credential_err(state, &e))?;
+    }
 
     // Record allocation + transition, then answer.
     state

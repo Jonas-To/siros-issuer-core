@@ -19,6 +19,15 @@ pub mod code {
     /// A missing or otherwise invalid key proof (OID4VCI credential
     /// error `invalid_proof`).
     pub const INVALID_PROOF: &str = "invalid_proof";
+    /// A unique auxiliary-data commitment conflicts with a recorded one
+    /// (the Credential Auxiliary Data extension §6.4 steps 1 and 5:
+    /// a different commitment for a key value already recorded — vc
+    /// #854/siros-vc PR #19's `auxiliary_data_conflict`).
+    pub const AUXILIARY_DATA_CONFLICT: &str = "auxiliary_data_conflict";
+    /// The credential request is denied (OID4VCI 1.0 §8.3.1.2
+    /// `credential_request_denied`) — vc #854's answer for a unique
+    /// to_wallet commitment already recorded.
+    pub const CREDENTIAL_REQUEST_DENIED: &str = "credential_request_denied";
     /// A malformed credential request (OID4VCI credential error
     /// `invalid_credential_request`).
     pub const INVALID_CREDENTIAL_REQUEST: &str = "invalid_credential_request";
@@ -80,6 +89,14 @@ impl Error {
 
     pub fn invalid_proof(message: impl Into<String>) -> Self {
         Self::new(code::INVALID_PROOF, message)
+    }
+
+    pub fn auxiliary_data_conflict(message: impl Into<String>) -> Self {
+        Self::new(code::AUXILIARY_DATA_CONFLICT, message)
+    }
+
+    pub fn credential_request_denied(message: impl Into<String>) -> Self {
+        Self::new(code::CREDENTIAL_REQUEST_DENIED, message)
     }
 
     pub fn invalid_credential_request(message: impl Into<String>) -> Self {

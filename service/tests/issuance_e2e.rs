@@ -172,6 +172,10 @@ encoding = "base64url"
 [[zk.rulebooks.nym_auth.auxiliary_data.to_issuer]]
 alg = "sha-256"
 path = ["eu.europa.ec.eudi.nym_auth.1", "psc"]
+# Issue #69 / vc #854: one psc per ssc — the demo posture (the rulebook
+# allows one psc per subject; the ssc is the derived seed commitment
+# that keys the subject).
+unique = {{ key = [["eu.europa.ec.eudi.nym_auth.1", "ssc"]] }}
 
 [zk.rulebooks.nym_auth.auxiliary_data.to_wallet.opening]
 hkdf = {{ secret_b64url = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", inputs = [
@@ -567,6 +571,11 @@ async fn spawn_service_with_config(
         // background loops) and the no-op-meter metrics.
         task_beats: std::sync::Arc::new(siros_issuer_service::api::TaskBeats::default()),
         metrics: std::sync::Arc::new(siros_issuer_service::metrics::RequestMetrics::new()),
+        // Issue #69: the in-process commitment record (the harness
+        // runs single-process; the Mongo backend is the deployment's).
+        commitments: std::sync::Arc::new(
+            siros_issuer_service::commitments::MemoryCommitments::new(),
+        ),
         rulebooks: config.zk.rulebooks.clone(),
         circuit_manifest,
         rate_limit: config.rate_limit.clone(),
@@ -3040,19 +3049,28 @@ async fn nym_auth_rulebook_issuance_resolves_salt_and_commitments_from_config() 
         base64::engine::general_purpose::STANDARD.encode(attestation_cert_der)
     ]);
     let now = now_unix();
-    let attestation = jose_rs::jws::compact::sign_with_jwk_options(
-        &attestation_key,
-        &serde_json::to_vec(&json!({
+    let attestation = {
+        // The required to_issuer entry rides the proof (the fixture's
+        // psc is mandatory — issue #68/#69: the wallet sends its
+        // commitment; the document carries it).
+        let psc = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([9u8; 32]);
+        let payload = serde_json::to_vec(&json!({
             "attested_keys": [device_jwk],
             "nonce": token["c_nonce"],
             "iat": now,
             "exp": now + 300,
+            "auxiliary_data": [{
+                "type": "hash_commitment",
+                "alg": "sha-256",
+                "path": ["eu.europa.ec.eudi.nym_auth.1", "psc"],
+                "commitment": psc,
+            }],
         }))
-        .unwrap(),
-        &header,
-        &jose_rs::jws::compact::SignOptions::new().with_key_reference_headers(true),
-    )
-    .unwrap();
+        .unwrap();
+        let opts = jose_rs::jws::compact::SignOptions::new().with_key_reference_headers(true);
+        jose_rs::jws::compact::sign_with_jwk_options(&attestation_key, &payload, &header, &opts)
+            .unwrap()
+    };
 
     // 3. Credential — with response encryption (issue #21): a to_wallet
     //    opening never crosses the wire in the clear; the plain request
@@ -3237,6 +3255,7 @@ async fn nym_auth_rulebook_issuance_resolves_salt_and_commitments_from_config() 
     let items = ns.1.as_array().expect("namespace items").clone();
 
     let mut ssc_commitment: Option<Vec<u8>> = None;
+    let mut psc_commitment: Option<Vec<u8>> = None;
     let mut salt_lengths: Vec<usize> = Vec::new();
     for item in &items {
         let inner = match item {
@@ -3272,9 +3291,23 @@ async fn nym_auth_rulebook_issuance_resolves_salt_and_commitments_from_config() 
                 other => panic!("ssc is a CBOR byte string (bstr), not {other:?}"),
             });
         }
+        // Issue #68: the wallet's psc commitment rides the same way
+        // (the bstr carrier, exactly the proof's bytes).
+        if identifier.as_deref() == Some("psc") {
+            let value = find("elementValue").expect("elementValue");
+            psc_commitment = Some(match &value {
+                ciborium::Value::Bytes(b) => b.clone(),
+                other => panic!("psc is a CBOR byte string (bstr), not {other:?}"),
+            });
+        }
     }
-    // 4+1 elements: the four subject claims + the ssc commitment.
-    assert_eq!(items.len(), 5, "subject claims + ssc, items: {items:?}");
+    // 4+2 elements: the four subject claims + the ssc commitment + the
+    // wallet's psc commitment (issue #68).
+    assert_eq!(
+        items.len(),
+        6,
+        "subject claims + ssc + psc, items: {items:?}"
+    );
     // vega-mc's catalog constraint: every salt 32 bytes — resolved from
     // the circuit manifest, NOT the default sizing (16).
     assert!(
@@ -3286,6 +3319,12 @@ async fn nym_auth_rulebook_issuance_resolves_salt_and_commitments_from_config() 
         ssc_commitment.expect("the ssc commitment"),
         expected,
         "the document commits sha-256(opening)"
+    );
+    // Issue #68: the document carries the wallet's psc verbatim.
+    assert_eq!(
+        psc_commitment.expect("the wallet's psc"),
+        vec![9u8; 32],
+        "the document carries the wallet's commitment bytes"
     );
 }
 
@@ -3699,6 +3738,349 @@ async fn the_wallets_to_issuer_commitments_ride_the_proofs_into_the_document() {
     assert!(
         text.contains("invalid_proof") && text.contains("auxiliary_data"),
         "a non-sha-256 commitment refuses invalid_proof: {status} {text}"
+    );
+}
+
+/// The unique commitments (issue #69 / vc #854): one psc per ssc — the
+/// demo posture the fixture configures. Sources of truth: vc #854's
+/// protocol (the first commitment per key value reserves, the record
+/// keeps once the credential issues, a different commitment refuses
+/// `auxiliary_data_conflict` on the to_issuer entry, the same
+/// commitment re-registers idempotently). The key: the derived ssc —
+/// the SAME subject derives the SAME ssc, so the second wallet's psc
+/// conflicts on the first's record.
+#[tokio::test]
+async fn a_unique_psc_conflicts_per_ssc_but_reregisters_idempotently() {
+    use base64::Engine as _;
+    use p256::pkcs8::EncodePrivateKey as _;
+
+    let allocator = x_allocator();
+    let service = spawn_service(Arc::new(PermitPdp), allocator, test_signer()).await;
+    let integrator = ec_key();
+    let attestation_key: jose_rs::jwk::Jwk = serde_json::from_str(
+        r#"{"kty":"EC","x":"ktT77AqMntawPyU772lBg8nd7cwENrYyOL_KWbYN8Jc","y":"67lPXEq5gJdimDYD0AacxLfRfIm2-fSNd3HBqyXXvBI","crv":"P-256","d":"KJEKZo2PQq6E40P6HMenViCVBRXoWD2FDyevRsJnlG0","kid":"attestation-1","alg":"ES256","use":"sig"}"#,
+    )
+    .unwrap();
+    let device_jwk: Value = serde_json::from_str(
+        r#"{"kty":"EC","x":"_MUU-7kbV7WJXhrXJuDaAhHKqvDBHq-a4NH1ekAqo8I","y":"7JpnjHEJoyGLdjw_HkNBI9KU7CsswTrDTb7RSmLZ5m0","crv":"P-256","kid":"device-1","alg":"ES256","use":"sig"}"#,
+    )
+    .unwrap();
+    let attestation_cert_der = {
+        let key = p256::ecdsa::SigningKey::from_slice(
+            &siros_issuer_core::sdjwt_issue::b64u_decode(attestation_key.d.as_deref().unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        let pkcs8 = key.to_pkcs8_der().unwrap();
+        let kp = rcgen::KeyPair::from_pkcs8_der_and_sign_algo(
+            &rustls_pki_types::PrivatePkcs8KeyDer::from(pkcs8.as_bytes()),
+            &rcgen::PKCS_ECDSA_P256_SHA256,
+        )
+        .unwrap();
+        let params =
+            rcgen::CertificateParams::new(vec!["attestation.example.org".to_string()]).unwrap();
+        params.self_signed(&kp).unwrap().der().to_vec()
+    };
+    let response_encryption_key = jose_rs::jwk::generate_ec("P-256").unwrap();
+
+    // One issuance of the SAME subject with a given psc — the full
+    // flow (the recorded ssc keys the record; the second flow with a
+    // different psc conflicts).
+    async fn issue_with_psc(
+        service: &TestService,
+        integrator: &jose_rs::jwk::Jwk,
+        attestation_key: &jose_rs::jwk::Jwk,
+        device_jwk: &Value,
+        attestation_cert_der: &[u8],
+        response_encryption_key: &jose_rs::jwk::Jwk,
+        psc: [u8; 32],
+    ) -> reqwest::Response {
+        let client = reqwest::Client::new();
+        {
+            let (created, _) = create_session(
+                service,
+                integrator,
+                json!({
+                    "credential": "eu.europa.ec.eudi.nym_auth.1",
+                    "subject": {
+                        "eu.europa.ec.eudi.nym_auth.1": {
+                            "birth_date": "1982-07-12",
+                            "birthplace_country": "SE",
+                            "issuing_country": "SE",
+                            "personal_administrative_number": "18880307-9999",
+                        }
+                    }
+                }),
+            )
+            .await;
+            let create_status = created.status();
+            let body: Value = created.json().await.unwrap();
+            assert!(create_status.is_success(), "session create: {body}");
+            let offer_uri = body["offer_uri"].as_str().unwrap().to_owned();
+            let offer: Value = client
+                .get(format!(
+                    "{}{}",
+                    service.base,
+                    offer_uri.trim_start_matches(ISSUER_BASE)
+                ))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let code = offer["grants"][GRANT_PRE_AUTHORIZED_CODE]["pre-authorized_code"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let token: Value = client
+                .post(format!("{}/token", service.base))
+                .form(&token_form(&[
+                    ("grant_type", GRANT_PRE_AUTHORIZED_CODE.to_owned()),
+                    ("pre-authorized_code", code),
+                ]))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let mut header = jose_rs::JoseHeader::new("ES256");
+            header.typ = Some("key-attestation+jwt".to_owned());
+            header.x5c = Some(vec![
+                base64::engine::general_purpose::STANDARD.encode(attestation_cert_der)
+            ]);
+            let now = now_unix();
+            let attestation = {
+                let payload = serde_json::to_vec(&json!({
+                    "attested_keys": [device_jwk],
+                    "nonce": token["c_nonce"],
+                    "iat": now,
+                    "exp": now + 300,
+                    "auxiliary_data": [{
+                        "type": "hash_commitment",
+                        "alg": "sha-256",
+                        "path": ["eu.europa.ec.eudi.nym_auth.1", "psc"],
+                        "commitment": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(psc),
+                    }],
+                }))
+                .unwrap();
+                let opts =
+                    jose_rs::jws::compact::SignOptions::new().with_key_reference_headers(true);
+                jose_rs::jws::compact::sign_with_jwk_options(
+                    attestation_key,
+                    &payload,
+                    &header,
+                    &opts,
+                )
+                .unwrap()
+            };
+            client
+                .post(format!("{}/credential", service.base))
+                .bearer_auth(token["access_token"].as_str().unwrap())
+                .json(&json!({
+                    "credential_configuration_id": "eu.europa.ec.eudi.nym_auth.1",
+                    "proofs": { "attestation": [attestation] },
+                    "credential_response_encryption": {
+                        "jwk": response_encryption_key.to_public_jwk(),
+                        "alg": "ECDH-ES",
+                        "enc": "A128GCM",
+                    },
+                }))
+                .send()
+                .await
+                .unwrap()
+        }
+    }
+
+    // The first wallet's psc: issued (the record keeps).
+    let response = issue_with_psc(
+        &service,
+        &integrator,
+        &attestation_key,
+        &device_jwk,
+        &attestation_cert_der,
+        &response_encryption_key,
+        [1u8; 32],
+    )
+    .await;
+    assert!(
+        response.status().is_success(),
+        "the first psc issues: {}",
+        response.text().await.unwrap()
+    );
+
+    // The second wallet's DIFFERENT psc over the SAME subject (the same
+    // derived ssc — the same key value): auxiliary_data_conflict.
+    let response = issue_with_psc(
+        &service,
+        &integrator,
+        &attestation_key,
+        &device_jwk,
+        &attestation_cert_der,
+        &response_encryption_key,
+        [2u8; 32],
+    )
+    .await;
+    let status = response.status();
+    let text = response.text().await.unwrap();
+    assert!(
+        text.contains("auxiliary_data_conflict"),
+        "a different psc for the same ssc refuses auxiliary_data_conflict: {status} {text}"
+    );
+
+    // The SAME commitment re-registers idempotently (a re-issuance of
+    // the same wallet's psc): issued.
+    let response = issue_with_psc(
+        &service,
+        &integrator,
+        &attestation_key,
+        &device_jwk,
+        &attestation_cert_der,
+        &response_encryption_key,
+        [1u8; 32],
+    )
+    .await;
+    assert!(
+        response.status().is_success(),
+        "the same psc re-registers idempotently: {}",
+        response.text().await.unwrap()
+    );
+
+    // ── The operator surface (issue #69 / vc #854): the lookup finds
+    // the record (keyed by the derived ssc the issuance committed),
+    // the reset removes it with an evidence reference, and the
+    // formerly-conflicting psc then issues.
+    let ssc_b64 = {
+        // The derived ssc the issuance recorded, re-derived exactly as
+        // the fixture configures it (HKDF over the subject's
+        // identifiers): the operator's key value is the commitment's
+        // padded standard base64, as the credential carries it.
+        let opening = siros_issuer_core::zk::Opening::Hkdf {
+            secret_b64url: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_owned(),
+            inputs: vec![
+                "issuing_country".to_owned(),
+                "personal_administrative_number".to_owned(),
+            ],
+            domain_info: Vec::new(),
+            bytes: 16,
+        };
+        let claims = std::collections::BTreeMap::from([
+            ("issuing_country".to_owned(), serde_json::json!("SE")),
+            (
+                "personal_administrative_number".to_owned(),
+                serde_json::json!("18880307-9999"),
+            ),
+        ]);
+        let opened = opening.open(&claims).unwrap();
+        let commitment = siros_issuer_core::zk::hash_commitment("sha-256", &opened).unwrap();
+        siros_issuer_core::zk::encode_commitment("base64", &commitment).unwrap()
+    };
+    async fn operator_call(
+        service: &TestService,
+        integrator: &jose_rs::jwk::Jwk,
+        path: &str,
+        body: Value,
+    ) -> reqwest::Response {
+        reqwest::Client::new()
+            .post(format!("{}/api/v1/auxiliary_data/{path}", service.base))
+            .header(
+                "Authorization",
+                format!(
+                    "Bearer {}",
+                    client_assertion(integrator, &Url::parse(ISSUER_BASE).unwrap())
+                ),
+            )
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+    }
+    let lookup_body = json!({
+        "credential": "eu.europa.ec.eudi.nym_auth.1",
+        "entry": ["eu.europa.ec.eudi.nym_auth.1", "psc"],
+        "key_values": [ssc_b64],
+    });
+    let found = operator_call(&service, &integrator, "lookup", lookup_body.clone()).await;
+    let status = found.status();
+    let text = found.text().await.unwrap();
+    assert!(
+        status.is_success() && text.contains("\"recorded\":true"),
+        "the operator lookup finds the record: {status} {text}"
+    );
+
+    // The reset removes it (the evidence reference rides the audit).
+    let reset = operator_call(
+        &service,
+        &integrator,
+        "reset",
+        json!({
+            "credential": "eu.europa.ec.eudi.nym_auth.1",
+            "entry": ["eu.europa.ec.eudi.nym_auth.1", "psc"],
+            "key_values": [ssc_b64],
+            "evidence": "case-42",
+        }),
+    )
+    .await;
+    let status = reset.status();
+    let text = reset.text().await.unwrap();
+    assert!(
+        status.is_success() && text.contains("\"reset\":true"),
+        "the operator reset removes the record: {status} {text}"
+    );
+
+    // The formerly-conflicting psc now issues (the record is gone).
+    let response = issue_with_psc(
+        &service,
+        &integrator,
+        &attestation_key,
+        &device_jwk,
+        &attestation_cert_der,
+        &response_encryption_key,
+        [2u8; 32],
+    )
+    .await;
+    assert!(
+        response.status().is_success(),
+        "after the reset, the second wallet's psc issues: {}",
+        response.text().await.unwrap()
+    );
+
+    // The new record removes too — and a reset that then finds nothing
+    // answers 404 (the lost race).
+    let reset = operator_call(
+        &service,
+        &integrator,
+        "reset",
+        json!({
+            "credential": "eu.europa.ec.eudi.nym_auth.1",
+            "entry": ["eu.europa.ec.eudi.nym_auth.1", "psc"],
+            "key_values": [ssc_b64],
+            "evidence": "case-43",
+        }),
+    )
+    .await;
+    assert!(
+        reset.status().is_success(),
+        "the new record removes too: {}",
+        reset.text().await.unwrap()
+    );
+    let reset = operator_call(
+        &service,
+        &integrator,
+        "reset",
+        json!({
+            "credential": "eu.europa.ec.eudi.nym_auth.1",
+            "entry": ["eu.europa.ec.eudi.nym_auth.1", "psc"],
+            "key_values": [ssc_b64],
+            "evidence": "case-44",
+        }),
+    )
+    .await;
+    assert_eq!(
+        reset.status(),
+        404,
+        "a reset that finds nothing answers 404"
     );
 }
 
@@ -6184,11 +6566,21 @@ async fn a_to_wallet_opening_refuses_a_plain_response() {
     ]);
     let now = now_unix();
     let attestation = {
+        // The required to_issuer entry rides the proof (the fixture's
+        // psc is mandatory — issue #68/#69), so this test reaches the
+        // ENCRYPTION refusal it exists to prove.
+        let psc = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([9u8; 32]);
         let payload = serde_json::to_vec(&json!({
             "attested_keys": [device_jwk],
             "nonce": token["c_nonce"],
             "iat": now,
             "exp": now + 300,
+            "auxiliary_data": [{
+                "type": "hash_commitment",
+                "alg": "sha-256",
+                "path": ["eu.europa.ec.eudi.nym_auth.1", "psc"],
+                "commitment": psc,
+            }],
         }))
         .unwrap();
         let opts = jose_rs::jws::compact::SignOptions::new().with_key_reference_headers(true);

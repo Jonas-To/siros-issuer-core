@@ -151,6 +151,61 @@ pub fn auxiliary_data_plans(
                 .iter()
                 .map(|entry| entry.path.clone())
                 .collect();
+            // The `unique` validation (issue #69 / vc #854's startup
+            // rules): every key part names a declared claim, none holds
+            // the entry itself, an SD-JWT key part the builder writes
+            // refuses, and a unique to_issuer entry the type metadata
+            // leaves optional refuses — the uniqueness of an entry that
+            // may not arrive is ill-defined.
+            for entry in rulebook
+                .auxiliary_data
+                .to_wallet
+                .iter()
+                .chain(rulebook.auxiliary_data.to_issuer.iter())
+            {
+                let Some(unique) = &entry.unique else {
+                    continue;
+                };
+                for key_path in &unique.key {
+                    if key_path == &entry.path {
+                        return Err(siros_issuer_core::Error::configuration(format!(
+                            "auxiliary_data_supported: the unique key of rulebook {name:?} \
+                             holds the entry itself ({:?})",
+                            entry.path
+                        )));
+                    }
+                    if is_sd_jwt
+                        && matches!(
+                            key_path.first().map(String::as_str),
+                            Some("iss" | "iat" | "exp" | "vct" | "status" | "cnf")
+                        )
+                    {
+                        return Err(siros_issuer_core::Error::configuration(format!(
+                            "auxiliary_data_supported: the unique key part {key_path:?} of \
+                             rulebook {name:?} addresses a claim the SD-JWT builder writes"
+                        )));
+                    }
+                    if claim_at_path(resolved, key_path).is_none() {
+                        return Err(siros_issuer_core::Error::configuration(format!(
+                            "auxiliary_data_supported: the unique key part {key_path:?} of \
+                             rulebook {name:?} names no claim the credential {credential:?} \
+                             declares"
+                        )));
+                    }
+                }
+                if to_issuer_paths.contains(&entry.path)
+                    && claim_at_path(resolved, &entry.path)
+                        .map(|claim| !claim.mandatory)
+                        .unwrap_or(true)
+                {
+                    return Err(siros_issuer_core::Error::configuration(format!(
+                        "auxiliary_data_supported: the unique to_issuer entry {:?} of rulebook \
+                         {name:?} addresses a claim the type metadata leaves optional — a \
+                         unique entry the wallet may leave out is ill-defined",
+                        entry.path
+                    )));
+                }
+            }
             for entry in plan.to_wallet.iter_mut().chain(plan.to_issuer.iter_mut()) {
                 let claim = claim_at_path(resolved, &entry.path).ok_or_else(|| {
                     siros_issuer_core::Error::configuration(format!(
@@ -370,6 +425,12 @@ pub struct AppState {
     pub task_beats: std::sync::Arc<TaskBeats>,
     /// D13: the request metrics instruments.
     pub metrics: std::sync::Arc<crate::metrics::RequestMetrics>,
+    /// The unique-commitment record (issue #69 / vc #854): the
+    /// multi-replica store behind a `unique` entry's one-commitment-per-
+    /// key-value promise. The memory backend serves tests and
+    /// single-process dev; the configured MongoDB is the production
+    /// answer (the D10 shared-replay-store lesson).
+    pub commitments: std::sync::Arc<dyn crate::commitments::CommitmentStore>,
     /// RFC 6749 §6 refresh tokens (gap 1, design §12.1's third grant):
     /// None ⇒ the grant is off — `unsupported_grant_type` at /token,
     /// nothing minted, nothing advertised in the AS metadata.
@@ -583,6 +644,18 @@ pub fn router(state: AppState) -> axum::Router {
         .route(
             "/api/v1/issuance/sessions/{id}/preview",
             axum::routing::get(backend::preview_session),
+        )
+        // The unique-commitment operator surface (issue #69 / vc
+        // #854): find when a key value's commitment was recorded, and
+        // remove it with an evidence reference (the backend API's
+        // integrator auth + the credential's PDP permit gate both).
+        .route(
+            "/api/v1/auxiliary_data/lookup",
+            axum::routing::post(backend::auxiliary_data_lookup),
+        )
+        .route(
+            "/api/v1/auxiliary_data/reset",
+            axum::routing::post(backend::auxiliary_data_reset),
         )
         // SD-JWT VC §6.3.1 (EC TS12 §4.1.1): the type metadata served AT
         // the attestation's `vct` URL — the fallback path matches the

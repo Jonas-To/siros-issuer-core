@@ -170,6 +170,38 @@ async fn run(config_path: &str) -> siros_issuer_core::Result<()> {
         Arc::new(store::MemoryStore::new())
     };
 
+    // The unique-commitment record (issue #69 / vc #854): the
+    // multi-replica store behind a `unique` entry's one-commitment-per-
+    // key-value promise — the same backend selection as the session
+    // store (a uniqueness that held only per-process would let two
+    // replicas record the same value).
+    #[cfg(feature = "mongo")]
+    let commitments_dyn: Arc<dyn siros_issuer_service::commitments::CommitmentStore> =
+        match &config.storage.mongodb {
+            Some(mongo) => {
+                let client = mongodb::Client::with_uri_str(&mongo.uri)
+                    .await
+                    .unwrap_or_else(|e| {
+                        eprintln!("siros-issuer-service: MongoDB connect (commitments): {e}");
+                        std::process::exit(1);
+                    });
+                let store = siros_issuer_service::commitments::MongoCommitments::connect(
+                    &client,
+                    &mongo.database,
+                )
+                .await
+                .unwrap_or_else(|e| {
+                    eprintln!("siros-issuer-service: MongoDB connect (commitments): {e}");
+                    std::process::exit(1);
+                });
+                Arc::new(store)
+            }
+            None => Arc::new(siros_issuer_service::commitments::MemoryCommitments::new()),
+        };
+    #[cfg(not(feature = "mongo"))]
+    let commitments_dyn: Arc<dyn siros_issuer_service::commitments::CommitmentStore> =
+        Arc::new(siros_issuer_service::commitments::MemoryCommitments::new());
+
     // Rate counters (§11): the in-process counter serves the
     // single-process default; a Mongo-backed deployment shares the
     // budget across replicas (`[storage.mongodb]` ⇒ shared counters,
@@ -392,6 +424,7 @@ async fn run(config_path: &str) -> siros_issuer_core::Result<()> {
             })
         },
         metrics: std::sync::Arc::new(siros_issuer_service::metrics::RequestMetrics::new()),
+        commitments: commitments_dyn,
         access_token_ttl_seconds: config.issuance.access_token_ttl_seconds,
         c_nonce_ttl_seconds: config.issuance.c_nonce_ttl_seconds,
         rulebooks: config.zk.rulebooks.clone(),
