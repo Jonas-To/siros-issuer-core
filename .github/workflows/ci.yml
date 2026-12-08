@@ -23,6 +23,13 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --locked --workspace
+      # The configuration-reference guard (ported from verifier-core):
+      # the reference is GENERATED from the config structs' doc comments —
+      # a config field whose docs change without regenerating drifts the
+      # committed reference, and a NEW field without a doc comment shows
+      # an empty Notes cell. Both are caught here, never in a review.
+      - name: The configuration reference is current
+        run: python3 scripts/gen-config-docs.py --check
 
   mongo:
     # The production SessionStore backend, against a real mongod (the

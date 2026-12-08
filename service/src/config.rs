@@ -15,28 +15,49 @@ pub struct Config {
     /// at startup). Absent ⇒ logs only.
     #[serde(default)]
     pub telemetry: crate::telemetry::TelemetryCfg,
+    /// The issuer's own identity and its metadata posture.
     pub issuer: IssuerCfg,
+    /// The signing surfaces (§11.1): the credential key (file or PKCS#11), its
+    /// chain, the signed-metadata key, and the request-encryption key.
     #[serde(default)]
     pub signing: SigningCfg,
+    /// The authorization server surface (§12.2): pre-registered clients, the scope
+    /// map, the client-auth and attestation postures, the grants.
     #[serde(default)]
     pub authorization: AuthorizationCfg,
+    /// The working catalog's source (§8.1): exactly one of a static fixture dir or
+    /// live registry mirrors — anything else refuses at startup.
     #[serde(default)]
     pub catalog: CatalogCfg,
+    /// The session store backend (§6.4): absent = in-memory (tests, single-process
+    /// dev); `[storage.mongodb]` = the multi-replica production store.
     #[serde(default)]
     pub storage: StorageCfg,
     /// Wallet-surface rate limiting (§11): vc's defaults unless set.
     #[serde(default)]
     pub rate_limit: crate::rate_limit::RateLimitCfg,
+    /// The ZK layer (§8.3): the circuit catalog, the rulebooks, the seed providers,
+    /// the auxiliary-data advertisement.
     #[serde(default)]
     pub zk: ZkCfg,
+    /// The issuance posture (§7): credential lifetimes, batch and deferred
+    /// issuance, the response metadata knob.
     #[serde(default)]
     pub issuance: IssuanceCfg,
+    /// The service's own knobs (§4): the bind, the concurrency ceiling, the body
+    /// limit.
     #[serde(default)]
     pub service: ServiceCfg,
+    /// The session machine's knobs (§6): TTLs, retention, the vault key, the
+    /// tx_code grinding lockout, the nonce ring.
     #[serde(default)]
     pub session: SessionCfg,
+    /// The siros-status-service (§9): allocation and revocation. Absent: issuance
+    /// fails closed (no revocation handle).
     #[serde(default)]
     pub status_service: Option<StatusServiceCfg>,
+    /// The go-trust PDP (§11): every issuance decision crosses it, fail-closed.
+    /// Absent: every decision is `pdp_unavailable`.
     #[serde(default)]
     pub pdp: Option<PdpCfg>,
 }
@@ -165,8 +186,14 @@ pub struct RulebookCfg {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuxiliaryDataCfg {
+    /// The openings the issuer derives and returns (the Credential Auxiliary Data
+    /// extension): each entry's commitment rides the credential at its path, the
+    /// opening rides the response (encrypted — never in the clear).
     #[serde(default)]
     pub to_wallet: Vec<AuxiliaryEntryCfg>,
+    /// The commitments the wallet sends in its key proofs (the extension's entries
+    /// ride the verified proofs); the credential carries them at their path — only
+    /// when sent (the removal rule: a source value at an entry's path never rides).
     #[serde(default)]
     pub to_issuer: Vec<AuxiliaryEntryCfg>,
 }
@@ -416,8 +443,10 @@ pub struct IssuanceCfg {
     /// SD-JWT VC lifetime (`exp` − `iat`).
     #[serde(default = "default_credential_validity")]
     pub credential_validity_seconds: i64,
+    /// The access token's TTL (Final §7.1).
     #[serde(default = "default_access_token_ttl")]
     pub access_token_ttl_seconds: i64,
+    /// The c_nonce freshness window (Final §7.1).
     #[serde(default = "default_c_nonce_ttl")]
     pub c_nonce_ttl_seconds: i64,
     /// Batch issuance (Final §12.2.2): the advertised `batch_size`,
@@ -478,6 +507,8 @@ pub struct IssuerCfg {
     /// only — `url` stays the identifier. Omitted when unset.
     #[serde(default)]
     pub display_name: Option<String>,
+    /// The authorization servers advertised in the credential-issuer metadata
+    /// (Final §12.2.1).
     #[serde(default)]
     pub authorization_servers: Vec<String>,
     /// The response-encryption posture (issue #21): the issuer
@@ -528,6 +559,7 @@ fn default_refresh_seconds() -> u64 {
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ServiceCfg {
+    /// The service's bind address.
     pub bind: String,
     /// D7 (deployability): the in-flight ceiling — over it, the
     /// service answers 503 `temporarily_unavailable` instead of
@@ -559,8 +591,12 @@ impl Default for ServiceCfg {
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SessionCfg {
+    /// The session TTL default (D17).
     pub default_ttl_seconds: u64,
+    /// The session TTL ceiling (D17).
     pub max_ttl_seconds: u64,
+    /// The finalized session's retention window (the subject data's bounded
+    /// retention; the sweeper purges after it).
     pub retention_after_final_seconds: u64,
     /// The retention sweeper's period (design §6.3): every pass expires
     /// TTL-lapsed sessions, purges sealed data off final records, and
@@ -626,7 +662,11 @@ impl Default for SessionCfg {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StatusServiceCfg {
+    /// The status AS (the token endpoint base): the client-assertion exchange's
+    /// target.
     pub as_url: String,
+    /// The status ingestion API base: allocation (`POST /allocate`) and updates
+    /// ride it.
     pub ingestion_url: String,
     /// A dedicated signing key for the client assertions (a JWK file,
     /// 0600 deployment-managed): absent = the credential signer — the
@@ -686,6 +726,8 @@ impl StatusServiceCfg {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PdpCfg {
+    /// The go-trust PDP's AuthZEN endpoint. Every issuance decision crosses it,
+    /// fail-closed.
     pub url: String,
 }
 
