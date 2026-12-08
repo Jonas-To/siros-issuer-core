@@ -53,6 +53,7 @@ The response-encryption posture (issue #21): the issuer ANNOUNCES and REQUIRES e
 |---|---|---|---|
 | `mirrors` | `Vec<String>` | field default | TS11 registry mirrors, tried in order; the first that answers wins (design §8.1). Empty when `static_dir` is used. |
 | `static_dir` | `Option<PathBuf>` |  | Development/fixture mode: load the catalog from this directory and never touch the network. Exactly one of this and `mirrors` is valid. |
+| `serve` | `Vec<String>` | field default | The serve selection (issue #76): only these credential types are loaded, resolved, and advertised — the deployment's allow-list against a full registry mirror (a credential is selected when its IDENTIFIER — the vct or doctype — or its SCHEMA ID appears here). A full-registry mirror legitimately carries entries the deployment never issues (two PID mdoc schemas share the doctype `eu.europa.ec.eudi.pid.1`, a collision a non-PID deployment does not serve); the selection keeps the fail-closed collision check for the types actually served. A listed name the mirror does not carry is a startup error — never a silently empty catalog. The identifier collisions WITHIN the selected set still refuse. Empty (unset): today's behaviour — serve the whole mirror. |
 | `refresh_seconds` | `u64` | `default_refresh_seconds()` | Refresh interval for the working catalog. 0 disables refresh. |
 
 ### `SigningCfg`
@@ -154,7 +155,7 @@ D7 (deployability): the in-flight ceiling — over it, the service answers 503 `
 
 *Strict: unknown fields refuse the parse.*
 
-Local-test-only: allow plain-HTTP non-loopback URLs (the conformance compose network). The verifier-core conformance fixtures carry the same escape hatch (allow_invalid_status_list_certificates). Never set this outside a test deployment.
+Development/fixture mode: load the catalog from this directory and never touch the network. Exactly one of this and `mirrors` is valid.
 
 | Option | Type | Default | Notes |
 |---|---|---|---|

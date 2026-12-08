@@ -547,6 +547,20 @@ pub struct CatalogCfg {
     /// Development/fixture mode: load the catalog from this directory and
     /// never touch the network. Exactly one of this and `mirrors` is valid.
     pub static_dir: Option<PathBuf>,
+    /// The serve selection (issue #76): only these credential types are
+    /// loaded, resolved, and advertised — the deployment's allow-list
+    /// against a full registry mirror (a credential is selected when
+    /// its IDENTIFIER — the vct or doctype — or its SCHEMA ID appears
+    /// here). A full-registry mirror legitimately carries entries the
+    /// deployment never issues (two PID mdoc schemas share the doctype
+    /// `eu.europa.ec.eudi.pid.1`, a collision a non-PID deployment does
+    /// not serve); the selection keeps the fail-closed collision check
+    /// for the types actually served. A listed name the mirror does not
+    /// carry is a startup error — never a silently empty catalog. The
+    /// identifier collisions WITHIN the selected set still refuse.
+    /// Empty (unset): today's behaviour — serve the whole mirror.
+    #[serde(default)]
+    pub serve: Vec<String>,
     /// Refresh interval for the working catalog. 0 disables refresh.
     #[serde(default = "default_refresh_seconds")]
     pub refresh_seconds: u64,

@@ -21,17 +21,26 @@ pub enum CatalogSource {
     Http {
         client: reqwest::Client,
         mirrors: Vec<url::Url>,
+        /// The serve selection (issue #76): empty = the whole mirror.
+        serve: Vec<String>,
     },
     /// Fixtures / air-gapped deployment: `schema-page.json` plus
     /// `documents.json` (a list of `{format, uri, body}` entries). URIs are
     /// matched, never fetched.
-    Static(PathBuf),
+    Static {
+        dir: PathBuf,
+        /// The serve selection (issue #76): empty = the whole dir.
+        serve: Vec<String>,
+    },
 }
 
 impl CatalogSource {
     pub fn from_config(cfg: &crate::config::CatalogCfg) -> Result<Self> {
         if let Some(dir) = &cfg.static_dir {
-            return Ok(CatalogSource::Static(dir.clone()));
+            return Ok(CatalogSource::Static {
+                dir: dir.clone(),
+                serve: cfg.serve.clone(),
+            });
         }
         let mirrors = cfg
             .mirrors
@@ -50,13 +59,26 @@ impl CatalogSource {
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .map_err(|e| Error::configuration(format!("catalog HTTP client: {e}")))?;
-        Ok(CatalogSource::Http { client, mirrors })
+        Ok(CatalogSource::Http {
+            client,
+            mirrors,
+            serve: cfg.serve.clone(),
+        })
+    }
+
+    /// The serve selection (issue #76), whichever the source shape.
+    pub fn serve(&self) -> &[String] {
+        match self {
+            CatalogSource::Http { serve, .. } | CatalogSource::Static { serve, .. } => serve,
+        }
     }
 }
 
-/// Load the full working catalog: page through the registry, fetch every
-/// indexed-format schema document, and hand the result to the fail-closed
-/// core builder (design §8.1).
+/// Load the working catalog: page through the registry, fetch every
+/// indexed-format schema document, and hand the result to the
+/// fail-closed core builder (design §8.1). The serve selection
+/// (issue #76), when set, filters before the build — only the
+/// selected credential types load, resolve, and advertise.
 pub async fn load_catalog(source: &CatalogSource) -> Result<siros_verifier_core::ts11::Catalog> {
     let schemas = load_schemas(source).await?;
     let mut documents = Vec::new();
@@ -75,19 +97,21 @@ pub async fn load_catalog(source: &CatalogSource) -> Result<siros_verifier_core:
             });
         }
     }
-    siros_issuer_core::catalog::build_catalog(documents)
+    siros_issuer_core::catalog::build_catalog_serving(documents, source.serve())
 }
 
 async fn load_schemas(source: &CatalogSource) -> Result<Vec<SchemaMeta>> {
     match source {
-        CatalogSource::Static(dir) => {
+        CatalogSource::Static { dir, .. } => {
             let page_path = dir.join("schema-page.json");
             let body = std::fs::read(&page_path).map_err(|e| {
                 Error::configuration(format!("reading {}: {e}", page_path.display()))
             })?;
             Ok(parse_schema_page(&body)?.schemas)
         }
-        CatalogSource::Http { client, mirrors } => {
+        CatalogSource::Http {
+            client, mirrors, ..
+        } => {
             let mut schemas = Vec::new();
             for mirror in mirrors {
                 match fetch_paginated(client, mirror).await {
@@ -133,7 +157,7 @@ async fn fetch_paginated(client: &reqwest::Client, mirror: &url::Url) -> Result<
 
 async fn fetch_document(source: &CatalogSource, uri: &str) -> Result<Vec<u8>> {
     match source {
-        CatalogSource::Static(dir) => {
+        CatalogSource::Static { dir, .. } => {
             let entries: Vec<StaticDocument> = {
                 let path = dir.join("documents.json");
                 let body = std::fs::read(&path).map_err(|e| {

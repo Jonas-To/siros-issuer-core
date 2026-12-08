@@ -29,6 +29,83 @@ pub fn build_catalog(documents: Vec<RegistryDocument>) -> Result<Catalog> {
     Ok(catalog)
 }
 
+/// The serve selection (issue #76): only the selected credential types
+/// load, resolve, and advertise. A credential is selected when its
+/// IDENTIFIER (the vct or doctype) or its SCHEMA ID appears in
+/// `serve`; the selection exists so a full-registry mirror can serve a
+/// deployment that issues a few types — a mirror legitimately carries
+/// entries the deployment never issues (two PID mdoc schemas share the
+/// doctype `eu.europa.ec.eudi.pid.1`), and the fail-closed collision
+/// check stays for the types actually SERVED.
+///
+/// The contract (the issue's proposal, verbatim):
+/// - identifier collisions WITHIN the selected set still fail closed;
+/// - a selected name the mirror does not list is a startup error —
+///   never a silently empty catalog;
+/// - an empty selection keeps today's behaviour (serve the whole
+///   mirror).
+pub fn build_catalog_serving(
+    documents: Vec<RegistryDocument>,
+    serve: &[String],
+) -> Result<Catalog> {
+    if serve.is_empty() {
+        return build_catalog(documents);
+    }
+    // The selection filters at the DOCUMENT level (the identifier
+    // resolution below mirrors ts11's: the dc+sd-jwt `vct`, the
+    // mso_mdoc `doctype` — the validation still runs over the real
+    // `Catalog::from_documents` path on the selected set).
+    let identifier_of = |document: &RegistryDocument| -> Option<String> {
+        let body: serde_json::Value = serde_json::from_slice(&document.body).ok()?;
+        body.get("vct")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| body.get("doctype").and_then(serde_json::Value::as_str))
+            .map(str::to_owned)
+    };
+    let selected = documents
+        .iter()
+        .filter(|document| {
+            let identifier = identifier_of(document);
+            serve.iter().any(|name| {
+                Some(name.as_str()) == identifier.as_deref() || name == &document.schema.id
+            })
+        })
+        .count();
+    // The not-found contract: every listed name must have matched a
+    // document — by identifier or schema id.
+    for name in serve {
+        let matched = documents.iter().any(|document| {
+            Some(name.as_str()) == identifier_of(document).as_deref() || name == &document.schema.id
+        });
+        if !matched {
+            return Err(Error::configuration(format!(
+                "catalog.serve names {name:?} which the catalog does not carry — \
+                 a selected type the source does not list is never silently skipped"
+            )));
+        }
+    }
+    if selected == 0 {
+        // Unreachable with the not-found check above (a listed name
+        // matched), kept as the belt-and-braces refusal.
+        return Err(Error::configuration(
+            "catalog.serve selected nothing — the catalog would be empty",
+        ));
+    }
+    let selected: Vec<RegistryDocument> = documents
+        .into_iter()
+        .filter(|document| {
+            let identifier = identifier_of(document);
+            serve.iter().any(|name| {
+                Some(name.as_str()) == identifier.as_deref() || name == &document.schema.id
+            })
+        })
+        .collect();
+    // The fail-closed validations run on the SELECTED set: identifier
+    // collisions within the selection still refuse; the mirror's
+    // unselected duplicates stay out.
+    build_catalog(selected)
+}
+
 /// The collision classes (fail-closed at load, `catalog_invalid`):
 ///
 /// - two credentials sharing an identifier (the live registry publishes
