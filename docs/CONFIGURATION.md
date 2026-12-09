@@ -56,6 +56,15 @@ both configured together is a startup refusal. The credential chain rides
 the mdoc `x5chain` and the SD-JWT `x5c` — the first certificate must
 certify the signing key, checked at load.
 
+**The algorithm comes from the key** (issue #78): a P-256 key signs
+ES256, a P-384 key signs ES384 — the credential metadata advertises the
+key's own algorithm, never a configured claim. What wallets and clients
+may SEND is the other half: `[signing] accepted_algs` (default
+`["ES256", "ES384"]`) is the allowlist the proof, DPoP, client-assertion
+and attestation endpoints verify against and the metadata advertises
+verbatim — and `dev_key_curve` names the ephemeral development key's
+curve (`P-256` the default, `P-384` to exercise the ES384 path).
+
 The signing set is **hot-reloadable**: SIGHUP re-reads the configured
 key material, re-validates it completely, and swaps only a fully valid
 set — a failed reload keeps the previous set live. In-flight issuance

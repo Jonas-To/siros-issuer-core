@@ -84,6 +84,10 @@ pub struct WalletAttestationEvaluator {
     audience: String,
     /// The JWKS HTTP resolver (IETF `iss` mode).
     jwks: JwksResolver,
+    /// The accepted signature algorithms (issue #78): the deployment's
+    /// configured allowlist — what the WIA and PoP verification accepts
+    /// and the AS metadata advertises.
+    accepted_algs: Vec<String>,
 }
 
 impl WalletAttestationEvaluator {
@@ -93,6 +97,7 @@ impl WalletAttestationEvaluator {
         policy: Arc<dyn AttestationPolicy>,
         mode: WiaMode,
         audience: url::Url,
+        accepted_algs: Vec<String>,
     ) -> Self {
         Self {
             pdp,
@@ -100,6 +105,7 @@ impl WalletAttestationEvaluator {
             mode,
             audience: siros_issuer_core::oid4vci::issuer_identifier(&audience).to_owned(),
             jwks: JwksResolver::new(reqwest::Client::new()),
+            accepted_algs,
         }
     }
 
@@ -264,10 +270,12 @@ impl WalletAttestationEvaluator {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        crate::auth::require_jws_alg(&alg, "attestation")?;
+        crate::auth::require_jws_alg(&alg, &self.accepted_algs, "attestation")?;
 
         // x5c: verify against the leaf (ETSI). The chain's trust is the
-        // PDP's to judge (this is signature verification only).
+        // PDP's to judge (this is signature verification only). The
+        // leaf may be P-256 or P-384 (issue #78) — the signature's
+        // length follows the curve.
         if identity.has_x5c {
             let leaf_b64 = identity.x5c.first().ok_or_else(|| {
                 Error::new(
@@ -277,21 +285,34 @@ impl WalletAttestationEvaluator {
             })?;
             let leaf_der = b64_decode_std(leaf_b64)
                 .map_err(|_| Error::new(code::INVALID_INPUT, "x5c leaf not base64"))?;
-            let leaf = leaf_verifying_key(&leaf_der)?;
+            let leaf = crate::auth::LeafKey::leaf_verifying_key(&leaf_der)?;
             let tbs = format!("{h}.{p}");
             let sig = b64u_decode(s)
                 .map_err(|_| Error::new(code::INVALID_INPUT, "attestation signature"))?;
-            let signature = p256::ecdsa::Signature::from_slice(&sig)
-                .map_err(|_| Error::new(code::INVALID_INPUT, "attestation signature form"))?;
-            use p256::ecdsa::signature::Verifier as _;
-            leaf.verify(tbs.as_bytes(), &signature).map_err(|_| {
+            match &leaf {
+                crate::auth::LeafKey::P256(key) => {
+                    let signature = p256::ecdsa::Signature::from_slice(&sig).map_err(|_| {
+                        Error::new(code::INVALID_INPUT, "attestation signature form")
+                    })?;
+                    use p256::ecdsa::signature::Verifier as _;
+                    key.verify(tbs.as_bytes(), &signature)
+                }
+                crate::auth::LeafKey::P384(key) => {
+                    let signature = p384::ecdsa::Signature::from_slice(&sig).map_err(|_| {
+                        Error::new(code::INVALID_INPUT, "attestation signature form")
+                    })?;
+                    use p384::ecdsa::signature::Verifier as _;
+                    key.verify(tbs.as_bytes(), &signature)
+                }
+            }
+            .map_err(|_| {
                 Error::new(
                     code::INVALID_INPUT,
                     "attestation signature verification failed",
                 )
             })?;
             return Ok(VerifiedKey {
-                jwk: leaf_to_jwk(&leaf)?,
+                jwk: leaf.to_jwk()?,
                 issuer: identity.cert_identity.clone(),
             });
         }
@@ -694,38 +715,4 @@ fn validate_attestation_pop(attestation: &str, pop: &str, expected_audience: &st
         return Err(Error::new(code::INVALID_INPUT, "pop missing iat claim"));
     }
     Ok(())
-}
-
-fn leaf_verifying_key(der: &[u8]) -> Result<p256::ecdsa::VerifyingKey> {
-    use x509_cert::der::{Decode, Encode};
-    let cert = x509_cert::Certificate::from_der(der)
-        .map_err(|_| Error::new(code::INVALID_INPUT, "x5c leaf not a certificate"))?;
-    let spki = cert
-        .tbs_certificate
-        .subject_public_key_info
-        .to_der()
-        .map_err(|_| Error::new(code::INVALID_INPUT, "x5c leaf SPKI"))?;
-    let parsed = x509_cert::spki::SubjectPublicKeyInfoOwned::from_der(&spki)
-        .map_err(|_| Error::new(code::INVALID_INPUT, "x5c leaf SPKI"))?;
-    let bytes = parsed
-        .subject_public_key
-        .as_bytes()
-        .ok_or_else(|| Error::new(code::INVALID_INPUT, "x5c leaf key not P-256"))?;
-    p256::ecdsa::VerifyingKey::from_sec1_bytes(bytes)
-        .map_err(|_| Error::new(code::INVALID_INPUT, "x5c leaf key not P-256"))
-}
-
-fn leaf_to_jwk(key: &p256::ecdsa::VerifyingKey) -> Result<jose_rs::jwk::Jwk> {
-    let point = key.to_encoded_point(false);
-    let bytes = point.as_bytes();
-    let (x, y) = (&bytes[1..33], &bytes[33..]);
-    serde_json::from_value(serde_json::json!({
-        "kty": "EC",
-        "crv": "P-256",
-        "x": siros_issuer_core::sdjwt_issue::b64u(x),
-        "y": siros_issuer_core::sdjwt_issue::b64u(y),
-        "alg": siros_issuer_core::signer::JWS_ALG,
-        "use": "sig",
-    }))
-    .map_err(|e| Error::new(code::INVALID_INPUT, format!("leaf jwk: {e}")))
 }

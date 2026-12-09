@@ -109,8 +109,15 @@ fn base() -> Url {
 #[test]
 fn attestation_proof_yields_the_attested_device_key() {
     let proof = attestation_jwt("key-attestation+jwt", C_NONCE, &attestation_jwk(), true);
-    let device = verify_attestation_proof(&proof, &base(), C_NONCE, NOW + 30, 60)
-        .expect("a well-formed attestation with aud verifies");
+    let device = verify_attestation_proof(
+        &proof,
+        &base(),
+        C_NONCE,
+        NOW + 30,
+        60,
+        &["ES256".to_owned()],
+    )
+    .expect("a well-formed attestation with aud verifies");
     // The returned key IS attested_keys[0] (public coordinates only).
     assert_eq!(device.x, device_jwk().x);
     assert_eq!(device.y, device_jwk().y);
@@ -124,8 +131,15 @@ fn attestation_proof_yields_the_attested_device_key() {
 #[test]
 fn attestation_proof_without_aud_verifies() {
     let proof = attestation_jwt("key-attestation+jwt", C_NONCE, &attestation_jwk(), false);
-    let device = verify_attestation_proof(&proof, &base(), C_NONCE, NOW + 30, 60)
-        .expect("the suite-shape attestation (no aud) must verify");
+    let device = verify_attestation_proof(
+        &proof,
+        &base(),
+        C_NONCE,
+        NOW + 30,
+        60,
+        &["ES256".to_owned()],
+    )
+    .expect("the suite-shape attestation (no aud) must verify");
     assert_eq!(device.x, device_jwk().x);
 }
 
@@ -147,8 +161,15 @@ fn attestation_proof_with_wrong_aud_is_invalid_proof() {
     let proof =
         jose_rs::jws::compact::sign_with_jwk_options(&attestation_jwk(), &payload, &header, &opts)
             .expect("signs");
-    let err = verify_attestation_proof(&proof, &base(), C_NONCE, NOW + 30, 60)
-        .expect_err("aud for another issuer must be refused");
+    let err = verify_attestation_proof(
+        &proof,
+        &base(),
+        C_NONCE,
+        NOW + 30,
+        60,
+        &["ES256".to_owned()],
+    )
+    .expect_err("aud for another issuer must be refused");
     assert_eq!(err.code, code::INVALID_PROOF, "{err}");
 }
 
@@ -162,8 +183,15 @@ fn attestation_proof_with_wrong_nonce_is_invalid_nonce() {
         &attestation_jwk(),
         false,
     );
-    let err = verify_attestation_proof(&proof, &base(), C_NONCE, NOW + 30, 60)
-        .expect_err("nonce mismatch must be refused");
+    let err = verify_attestation_proof(
+        &proof,
+        &base(),
+        C_NONCE,
+        NOW + 30,
+        60,
+        &["ES256".to_owned()],
+    )
+    .expect_err("nonce mismatch must be refused");
     assert_eq!(err.code, code::INVALID_NONCE, "{err}");
 }
 
@@ -172,8 +200,15 @@ fn attestation_proof_with_wrong_nonce_is_invalid_nonce() {
 #[test]
 fn attestation_proof_with_wrong_typ_is_invalid_proof() {
     let proof = attestation_jwt("openid4vci-proof+jwt", C_NONCE, &attestation_jwk(), false);
-    let err = verify_attestation_proof(&proof, &base(), C_NONCE, NOW + 30, 60)
-        .expect_err("wrong typ must be refused");
+    let err = verify_attestation_proof(
+        &proof,
+        &base(),
+        C_NONCE,
+        NOW + 30,
+        60,
+        &["ES256".to_owned()],
+    )
+    .expect_err("wrong typ must be refused");
     assert_eq!(err.code, code::INVALID_PROOF, "{err}");
 }
 
@@ -186,8 +221,15 @@ fn attestation_proof_signed_by_other_key_than_leaf_is_invalid_proof() {
     // The device key's private part signs, but the x5c leaf still covers
     // the attestation key: signature and leaf disagree.
     let proof = attestation_jwt("key-attestation+jwt", C_NONCE, &other_signer_jwk(), false);
-    let err = verify_attestation_proof(&proof, &base(), C_NONCE, NOW + 30, 60)
-        .expect_err("signature not over the leaf's key must be refused");
+    let err = verify_attestation_proof(
+        &proof,
+        &base(),
+        C_NONCE,
+        NOW + 30,
+        60,
+        &["ES256".to_owned()],
+    )
+    .expect_err("signature not over the leaf's key must be refused");
     assert_eq!(err.code, code::INVALID_PROOF, "{err}");
 }
 
@@ -195,8 +237,15 @@ fn attestation_proof_signed_by_other_key_than_leaf_is_invalid_proof() {
 #[test]
 fn expired_attestation_proof_is_refused() {
     let proof = attestation_jwt("key-attestation+jwt", C_NONCE, &attestation_jwk(), false);
-    let err = verify_attestation_proof(&proof, &base(), C_NONCE, NOW + 600, 60)
-        .expect_err("expired attestation must be refused");
+    let err = verify_attestation_proof(
+        &proof,
+        &base(),
+        C_NONCE,
+        NOW + 600,
+        60,
+        &["ES256".to_owned()],
+    )
+    .expect_err("expired attestation must be refused");
     assert_eq!(err.code, code::INVALID_PROOF, "{err}");
 }
 
@@ -217,8 +266,15 @@ fn attestation_proof_without_attested_keys_is_refused() {
     let proof =
         jose_rs::jws::compact::sign_with_jwk_options(&attestation_jwk(), &payload, &header, &opts)
             .expect("signs");
-    let err = verify_attestation_proof(&proof, &base(), C_NONCE, NOW + 30, 60)
-        .expect_err("missing attested_keys must be refused");
+    let err = verify_attestation_proof(
+        &proof,
+        &base(),
+        C_NONCE,
+        NOW + 30,
+        60,
+        &["ES256".to_owned()],
+    )
+    .expect_err("missing attested_keys must be refused");
     assert_eq!(err.code, code::INVALID_PROOF, "{err}");
 }
 
@@ -248,4 +304,95 @@ fn attestation_leaf_covers_the_attestation_key() {
         key.verifying_key(),
         "leaf SPKI must cover the signer"
     );
+}
+
+// ---- issue #78: the ES384 acceptance arm ---------------------------------
+//
+// Sources of truth: RFC 7518 §3.4a (ES384), and the advertisement
+// contract — the accepted list is what the endpoint verifies, so an
+// ES384 attestation verifies exactly when the list names ES384.
+
+/// A P-384 attestation key (generated — no fixture staleness), its
+/// `alg` naming the curve's own algorithm.
+fn attestation_jwk_p384() -> jose_rs::jwk::Jwk {
+    let mut jwk = jose_rs::jwk::generate_ec("P-384").expect("a P-384 key generates");
+    jwk.alg = Some("ES384".to_owned());
+    jwk
+}
+
+/// A self-signed P-384 leaf over the attestation key (the mdoc-roundtrip
+/// pattern: the SPKI must match the signing key).
+fn attestation_cert_der_p384(key: &p384::ecdsa::SigningKey) -> Vec<u8> {
+    use p384::pkcs8::EncodePrivateKey;
+    let pkcs8 = key.to_pkcs8_der().unwrap();
+    let kp = rcgen::KeyPair::from_pkcs8_der_and_sign_algo(
+        &rustls_pki_types::PrivatePkcs8KeyDer::from(pkcs8.as_bytes()),
+        &rcgen::PKCS_ECDSA_P384_SHA384,
+    )
+    .unwrap();
+    let params =
+        rcgen::CertificateParams::new(vec!["attestation384.example.org".to_string()]).unwrap();
+    params.self_signed(&kp).unwrap().der().to_vec()
+}
+
+/// An ES384 key-attestation JWT: the P-384 key signs, the x5c leaf is
+/// its own certificate.
+fn attestation_jwt_es384(nonce: &str, signer: &jose_rs::jwk::Jwk) -> String {
+    let key = p384::ecdsa::SigningKey::from_slice(
+        &base64::Engine::decode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            signer.d.as_deref().unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut header = jose_rs::JoseHeader::new("ES384");
+    header.typ = Some("key-attestation+jwt".to_owned());
+    header.x5c = Some(vec![STANDARD.encode(attestation_cert_der_p384(&key))]);
+    let claims = json!({
+        "attested_keys": [serde_json::to_value(device_jwk()).unwrap()],
+        "nonce": nonce,
+        "iat": NOW,
+        "exp": NOW + 300,
+        "aud": issuer_identifier(&Url::parse(ISSUER_BASE).unwrap()),
+    });
+    let payload = serde_json::to_vec(&claims).unwrap();
+    let opts = jose_rs::jws::compact::SignOptions::new().with_key_reference_headers(true);
+    jose_rs::jws::compact::sign_with_jwk_options(signer, &payload, &header, &opts).expect("signs")
+}
+
+/// An ES384 attestation verifies when the accepted list names ES384 —
+/// the P-384 x5c leaf parses (the 97-byte point) and the signature
+/// verifies under it.
+#[test]
+fn an_es384_attestation_verifies_when_accepted() {
+    let proof = attestation_jwt_es384(C_NONCE, &attestation_jwk_p384());
+    let device = verify_attestation_proof(
+        &proof,
+        &base(),
+        C_NONCE,
+        NOW + 30,
+        60,
+        &["ES256".to_owned(), "ES384".to_owned()],
+    )
+    .expect("an ES384 attestation verifies under the accepted list");
+    assert_eq!(device.x, device_jwk().x);
+    assert!(device.d.is_none(), "no private material may come back");
+}
+
+/// The SAME attestation refuses when the accepted list does not name
+/// ES384 — the allowlist is the gate, and the refusal is stable.
+#[test]
+fn an_es384_attestation_refuses_when_not_accepted() {
+    let proof = attestation_jwt_es384(C_NONCE, &attestation_jwk_p384());
+    let err = verify_attestation_proof(
+        &proof,
+        &base(),
+        C_NONCE,
+        NOW + 30,
+        60,
+        &["ES256".to_owned()],
+    )
+    .expect_err("an ES384 attestation against an ES256-only list must refuse");
+    assert!(err.to_string().contains("ES384"), "names the alg: {err}");
 }

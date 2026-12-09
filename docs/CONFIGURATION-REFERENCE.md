@@ -71,6 +71,8 @@ The connection URI (`mongodb://…`). HTTP-only URIs are refused in production b
 | `metadata_jwk_path` | `Option<std::path::PathBuf>` | field default | A separate key (JWK JSON) for the signed credential-issuer metadata (Final §12.2.2) only. Absent: the issuing key signs it. A trust framework may anchor the metadata signer on a different list than the attestation signer (WE BUILD: the WRP access certificate on the WRPAC Providers list). Must come with `metadata_cert_chain_path`. |
 | `metadata_pkcs11` | `Option<crate::pkcs11::Pkcs11Cfg>` | field default | The metadata key on a PKCS#11 token instead of in a file: the same provider selection as `pkcs11`, and mutually exclusive with `metadata_jwk_path`. May be on the same token as `pkcs11`. Must come with `metadata_cert_chain_path`. |
 | `metadata_cert_chain_path` | `Option<std::path::PathBuf>` | field default | The metadata key's certificate chain (PEM, leaf first): the signed metadata's x5c. Required with, and only with, a metadata key (`metadata_jwk_path` or `metadata_pkcs11`). |
+| `accepted_algs` | `Vec<String>` | `default_accepted_algs()` | The signature algorithms the proof, DPoP, client-assertion and attestation endpoints ACCEPT from wallets and clients (issue #78): advertised verbatim in the issuer and AS metadata (`proof_signing_alg_values_supported`, `dpop_signing_alg_values_supported`, the client-attestation lists). JOSE names from this build's vocabulary (ES256, ES384). NOT the credential signing algorithm — that is the signing key's own curve, never configured apart from it. Default: both. |
+| `dev_key_curve` | `String` | `default_dev_key_curve()` | The curve of the ephemeral development signing key generated when no `jwk_path` and no `pkcs11` are configured (issue #78): "P-256" (the default) or "P-384" — a development-only knob; restarts rotate the key either way. |
 
 ### `StatusServiceCfg`
 
@@ -123,7 +125,7 @@ deployment-managed: a mounted secret, not config), and every derivation is HKDF 
 
 *Strict: unknown fields refuse the parse.*
 
-requests sent as application/jwt (Final §8.2/§12.2.4). Absent: credential_request_encryption is omitted from metadata (the metadata suite warns then, in plain variants).
+The struct-level default agrees with the serde field defaults (issue #78): a config without a `[signing]` section accepts both algorithms and develops on P-256 — every construction route the same posture.
 
 | Option | Type | Default | Notes |
 |---|---|---|---|

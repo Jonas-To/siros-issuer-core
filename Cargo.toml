@@ -10,7 +10,7 @@ authors = ["SIROS Foundation"]
 
 [package]
 name = "siros-issuer-core"
-version = "0.11.0"
+version = "0.12.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -21,7 +21,10 @@ publish = false
 [dependencies]
 # Verification, TS 119 602/TS11 schema parsing and status-list formats come
 # from the verifier core; issuance never re-implements them.
-siros-verifier-core = { git = "https://github.com/sirosfoundation/siros-verifier-core", tag = "v0.1.8" }
+# Pinned rev by pinned rev (AGENTS). rev 3ad44b9 = main @ the #122
+# squash + the #125 ZK catalog-curve item: the ES384/P-384 verification
+# half this issuer's #78 work pins against (the issue's relay note).
+siros-verifier-core = { git = "https://github.com/sirosfoundation/siros-verifier-core", rev = "3ad44b9" }
 # Same JOSE stack as the verifier (its testutil issuance primitives, ported
 # into src/sdjwt_issue.rs and src/response.rs, use these).
 jose-rs = { version = "0.10", default-features = false }
@@ -30,6 +33,9 @@ getrandom = "0.4"
 base64 = "0.22"
 sha2 = { version = "0.11", default-features = false }
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+# Issue #78: the P-384 half of the signer (ES384 signing and the
+# holder/attestation key verification), matching verifier-core's pin.
+p384 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
 hkdf = "0.13"
 ciborium = "0.2"
 serde = { version = "1", features = ["derive"] }

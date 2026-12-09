@@ -34,19 +34,22 @@ pub(crate) fn aud_strings(claims: &Value) -> Vec<&str> {
     }
 }
 
-/// A JWS header's alg must be the one alg this surface speaks (ES256) —
-/// one refusal shape across the assertion/proof/attestation header
-/// checks (Sonar's duplication gate: the same check appeared in
-/// three modules).
-pub(crate) fn require_jws_alg(alg: &str, what: &str) -> siros_issuer_core::Result<()> {
+/// A JWS header's alg must be among the algorithms this surface accepts
+/// (the deployment's configured allowlist, validated against
+/// [`siros_issuer_core::signer::JWS_ALGS`] at startup — issue #78: ES384
+/// may ride alongside ES256) — one refusal shape across the
+/// assertion/proof/attestation header checks (Sonar's duplication gate:
+/// the same check appeared in three modules).
+pub(crate) fn require_jws_alg(
+    alg: &str,
+    accepted: &[String],
+    what: &str,
+) -> siros_issuer_core::Result<()> {
     use siros_issuer_core::Error;
-    if alg != siros_issuer_core::signer::JWS_ALG {
+    if !accepted.iter().any(|a| a == alg) {
         return Err(Error::new(
             siros_issuer_core::error::code::INVALID_INPUT,
-            format!(
-                "{what} alg {alg} is not {}",
-                siros_issuer_core::signer::JWS_ALG
-            ),
+            format!("{what} alg {alg} is none of {accepted:?} (as advertised)"),
         ));
     }
     Ok(())
@@ -91,6 +94,7 @@ pub fn verify_bearer_assertion(
     expected_aud: &url::Url,
     now: i64,
     leeway_secs: i64,
+    accepted_algs: &[String],
 ) -> Result<IntegratorIdentity> {
     let mut parts = token.split('.');
     let (h, _p, _s) = match (parts.next(), parts.next(), parts.next()) {
@@ -107,7 +111,7 @@ pub fn verify_bearer_assertion(
             .map_err(|_| Error::new(code::INVALID_INPUT, "assertion header is not base64url"))?,
     )
     .map_err(|e| Error::new(code::INVALID_INPUT, format!("assertion header: {e}")))?;
-    require_jws_alg(&header.alg, "assertion")?;
+    require_jws_alg(&header.alg, accepted_algs, "assertion")?;
     let jwk_value = header
         .jwk
         .clone()
@@ -193,6 +197,7 @@ pub fn verify_jwt_proof(
     expected_nonce: &str,
     now: i64,
     leeway_secs: i64,
+    accepted_algs: &[String],
 ) -> Result<Jwk> {
     let mut parts = proof.split('.');
     let (h, _p, _s) = match (parts.next(), parts.next(), parts.next()) {
@@ -209,7 +214,7 @@ pub fn verify_jwt_proof(
             .map_err(|_| Error::new(code::INVALID_INPUT, "proof header is not base64url"))?,
     )
     .map_err(|e| Error::new(code::INVALID_INPUT, format!("proof header: {e}")))?;
-    require_jws_alg(&header.alg, "proof")?;
+    require_jws_alg(&header.alg, accepted_algs, "proof")?;
     let jwk_value = header
         .jwk
         .clone()
@@ -305,6 +310,7 @@ pub fn verify_attestation_proof_all(
     expected_nonce: &str,
     now: i64,
     leeway_secs: i64,
+    accepted_algs: &[String],
 ) -> Result<Vec<Jwk>> {
     let mut parts = proof.split('.');
     let (h, _p, _s) = match (parts.next(), parts.next(), parts.next()) {
@@ -325,16 +331,14 @@ pub fn verify_attestation_proof_all(
         .get("alg")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    // ES256 is the one method the mso_mdoc configurations advertise in
-    // proof_types_supported; the alg is pinned before any verification
-    // runs so the token's own choice is never trusted.
-    if alg != siros_issuer_core::signer::JWS_ALG {
+    // The alg is pinned against the advertised allowlist before any
+    // verification runs so the token's own choice is never trusted
+    // (issue #78: the allowlist is the deployment's configured set —
+    // what the mso_mdoc configurations advertise verbatim).
+    if !accepted_algs.iter().any(|a| a == alg) {
         return Err(Error::new(
             code::INVALID_PROOF,
-            format!(
-                "attestation alg {alg:?} is not {} (as advertised)",
-                siros_issuer_core::signer::JWS_ALG
-            ),
+            format!("attestation alg {alg:?} is none of {accepted_algs:?} (as advertised)"),
         ));
     }
     if header.get("typ").and_then(Value::as_str) != Some("key-attestation+jwt") {
@@ -363,9 +367,9 @@ pub fn verify_attestation_proof_all(
     let leaf_der = siros_issuer_core::sdjwt_issue::b64u_decode(leaf_b64)
         .or_else(|_| siros_issuer_core::sdjwt_issue::b64_decode_std(leaf_b64))
         .map_err(|_| Error::new(code::INVALID_PROOF, "attestation x5c[0] not base64"))?;
-    let leaf = leaf_verifying_key(&leaf_der)?;
-    let leaf_jwk = leaf_to_jwk(&leaf)?;
-    // jose_rs applies the full JWS-layer binding (raw ES256 r||s
+    let leaf = LeafKey::leaf_verifying_key(&leaf_der)?;
+    let leaf_jwk = leaf.to_jwk()?;
+    // jose_rs applies the full JWS-layer binding (raw ES256/ES384 r||s
     // handling, alg/key consistency) — the same path the jwt proof uses.
     let payload = jose_rs::jws::compact::verify_with_jwk(&leaf_jwk, proof)
         .map_err(|e| Error::new(code::INVALID_PROOF, format!("attestation signature: {e}")))?;
@@ -442,53 +446,86 @@ pub fn verify_attestation_proof(
     expected_nonce: &str,
     now: i64,
     leeway_secs: i64,
+    accepted_algs: &[String],
 ) -> Result<Jwk> {
-    let mut keys =
-        verify_attestation_proof_all(proof, expected_aud, expected_nonce, now, leeway_secs)?;
+    let mut keys = verify_attestation_proof_all(
+        proof,
+        expected_aud,
+        expected_nonce,
+        now,
+        leeway_secs,
+        accepted_algs,
+    )?;
     Ok(keys.remove(0))
 }
 
-pub(crate) fn leaf_verifying_key(der: &[u8]) -> Result<p256::ecdsa::VerifyingKey> {
-    use x509_cert::der::{Decode, Encode};
-    let cert = x509_cert::Certificate::from_der(der)
-        .map_err(|_| Error::new(code::INVALID_PROOF, "x5c leaf not a certificate"))?;
-    let spki = cert
-        .tbs_certificate
-        .subject_public_key_info
-        .to_der()
-        .map_err(|_| Error::new(code::INVALID_PROOF, "x5c leaf SPKI"))?;
-    let sec1 = spki_raw_bytes(&spki)
-        .ok_or_else(|| Error::new(code::INVALID_PROOF, "x5c leaf key not P-256"))?;
-    p256::ecdsa::VerifyingKey::from_sec1_bytes(&sec1)
-        .map_err(|_| Error::new(code::INVALID_PROOF, "x5c leaf key not P-256"))
+/// An x5c leaf's curve-typed verifying key (issue #78): the SPKI point
+/// length selects the curve — 65 bytes = P-256, 97 = P-384 — and the
+/// JWK form carries the curve so jose-rs verifies under it. A leaf on
+/// any other curve refuses.
+#[derive(Debug, Clone)]
+pub(crate) enum LeafKey {
+    P256(p256::ecdsa::VerifyingKey),
+    P384(p384::ecdsa::VerifyingKey),
 }
 
-/// Extract the raw SEC1 point bytes from a DER SubjectPublicKeyInfo.
+impl LeafKey {
+    pub(crate) fn leaf_verifying_key(der: &[u8]) -> Result<Self> {
+        use x509_cert::der::{Decode, Encode};
+        let cert = x509_cert::Certificate::from_der(der)
+            .map_err(|_| Error::new(code::INVALID_PROOF, "x5c leaf not a certificate"))?;
+        let spki = cert
+            .tbs_certificate
+            .subject_public_key_info
+            .to_der()
+            .map_err(|_| Error::new(code::INVALID_PROOF, "x5c leaf SPKI"))?;
+        let sec1 = spki_raw_bytes(&spki)
+            .ok_or_else(|| Error::new(code::INVALID_PROOF, "x5c leaf key not P-256/P-384"))?;
+        if sec1.len() == 65 {
+            p256::ecdsa::VerifyingKey::from_sec1_bytes(&sec1)
+                .map(LeafKey::P256)
+                .map_err(|_| Error::new(code::INVALID_PROOF, "x5c leaf key not P-256/P-384"))
+        } else {
+            p384::ecdsa::VerifyingKey::from_sec1_bytes(&sec1)
+                .map(LeafKey::P384)
+                .map_err(|_| Error::new(code::INVALID_PROOF, "x5c leaf key not P-256/P-384"))
+        }
+    }
+
+    /// The leaf as a public JWK (no alg pin — jose_rs checks the header
+    /// alg against the key's curve) for `verify_with_jwk`.
+    pub(crate) fn to_jwk(&self) -> Result<Jwk> {
+        let (crv, x, y): (&str, Vec<u8>, Vec<u8>) = match self {
+            LeafKey::P256(key) => {
+                let bytes = key.to_encoded_point(false).as_bytes().to_vec();
+                ("P-256", bytes[1..33].to_vec(), bytes[33..].to_vec())
+            }
+            LeafKey::P384(key) => {
+                let bytes = key.to_encoded_point(false).as_bytes().to_vec();
+                ("P-384", bytes[1..49].to_vec(), bytes[49..].to_vec())
+            }
+        };
+        serde_json::from_value(serde_json::json!({
+            "kty": "EC",
+            "crv": crv,
+            "x": siros_issuer_core::sdjwt_issue::b64u(&x),
+            "y": siros_issuer_core::sdjwt_issue::b64u(&y),
+        }))
+        .map_err(|e| Error::new(code::INVALID_PROOF, format!("leaf jwk: {e}")))
+    }
+}
+
+/// Extract the raw SEC1 point bytes from a DER SubjectPublicKeyInfo:
+/// the uncompressed point 0x04 || X || Y — 65 bytes for P-256, 97 for
+/// P-384 (issue #78). Anything else is not a key this build verifies.
 fn spki_raw_bytes(spki_der: &[u8]) -> Option<Vec<u8>> {
     use x509_cert::der::Decode;
     let spki = x509_cert::spki::SubjectPublicKeyInfoOwned::from_der(spki_der).ok()?;
     // der 0.7's `raw_bytes` is the BIT STRING content without the
-    // unused-bits count (verifier-core's mdoc leaf uses the same): the
-    // SEC1 uncompressed point, 0x04 || X || Y — 65 bytes for P-256.
+    // unused-bits count (verifier-core's mdoc leaf uses the same).
     let point = spki.subject_public_key.raw_bytes();
-    if point.len() != 65 || point[0] != 0x04 {
+    if !matches!(point.len(), 65 | 97) || point[0] != 0x04 {
         return None;
     }
     Some(point.to_vec())
-}
-
-/// The x5c leaf's P-256 public key as a JWK (no alg pin — jose_rs checks
-/// the header alg against the key's curve) for `verify_with_jwk`.
-pub(crate) fn leaf_to_jwk(key: &p256::ecdsa::VerifyingKey) -> Result<Jwk> {
-    let point = key.to_encoded_point(false);
-    let bytes = point.as_bytes();
-    // SEC1 uncompressed: 0x04 || X || Y.
-    let (x, y) = (&bytes[1..33], &bytes[33..]);
-    serde_json::from_value(serde_json::json!({
-        "kty": "EC",
-        "crv": "P-256",
-        "x": siros_issuer_core::sdjwt_issue::b64u(x),
-        "y": siros_issuer_core::sdjwt_issue::b64u(y),
-    }))
-    .map_err(|e| Error::new(code::INVALID_PROOF, format!("leaf jwk: {e}")))
 }

@@ -52,7 +52,7 @@ fn pkcs11_signer_signs_both_issuer_signatures() {
     //    binding — the same path a wallet runs.
     let header = jose_rs::JoseHeader::new("ES256");
     let payload = serde_json::to_vec(&json!({"proof": "the hsm signs"})).unwrap();
-    let jws = signer.sign_es256(&header, &payload).expect("jws signs");
+    let jws = signer.sign(&header, &payload).expect("jws signs");
     let verified = jose_rs::jws::compact::verify_with_jwk(&public, &jws)
         .expect("the HSM-signed JWS verifies under the token's public key");
     assert_eq!(verified, payload);
@@ -61,7 +61,7 @@ fn pkcs11_signer_signs_both_issuer_signatures() {
     //    pre-hash, raw `r || s` (64 bytes for P-256) — verified under the
     //    token's public key directly.
     let tbs = b"SIG_STRUCTURE_BYTES";
-    let raw = signer.sign_es256_raw(tbs).expect("raw Sig_structure signs");
+    let raw = signer.sign_raw(tbs).expect("raw Sig_structure signs");
     assert_eq!(raw.len(), 64, "raw r||s, 2x32 bytes for P-256");
     let signature = p256::ecdsa::Signature::from_slice(&raw).expect("raw signature parses");
     use p256::ecdsa::signature::Verifier as _;

@@ -60,6 +60,18 @@ pub struct CircuitDescriptor {
     pub published: bool,
     #[serde(default)]
     pub status: String,
+    /// The issuer-signature algorithm this circuit proves, as a
+    /// fully-specified RFC 9864 identifier ("ESP256"/"ESP384" —
+    /// go-zk-circuits' `docs/algorithms.md`, the only vocabulary).
+    /// Absent = a pre-transition catalog entry: ESP256 (the doc's
+    /// consumer rule; this catalog never serves an entry without
+    /// both fields).
+    #[serde(default)]
+    pub issuer_alg: Option<String>,
+    /// The device-key algorithm this circuit binds — same vocabulary,
+    /// same absent rule.
+    #[serde(default)]
+    pub device_alg: Option<String>,
     #[serde(default)]
     pub params: BTreeMap<String, serde_json::Value>,
 }
@@ -388,4 +400,166 @@ fn pinned_policy(pinned: usize) -> Result<super::SaltPolicy> {
     } else {
         Ok(super::SaltPolicy::Fixed(pinned))
     }
+}
+
+/// The fully-specified signature-algorithm identifier (RFC 9864) for a
+/// JOSE name — go-zk-circuits' `docs/algorithms.md` wire-to-identifier
+/// table, restricted to the vocabulary this issuer speaks (issue #78):
+/// `ES256` → `ESP256`, `ES384` → `ESP384`. Anything else refuses — "an
+/// identifier missing from the vocabulary you were built with, or one
+/// you do not implement, is refused. It is never read as `ESP256`."
+pub fn circuit_alg(jose_alg: &str) -> Result<String> {
+    match jose_alg {
+        "ES256" => Ok("ESP256".to_owned()),
+        "ES384" => Ok("ESP384".to_owned()),
+        other => Err(Error::new(
+            code::CATALOG_INVALID,
+            format!(
+                "algorithm {other:?} is outside the circuit vocabulary this build speaks (ESP256, ESP384)"
+            ),
+        )),
+    }
+}
+
+/// The circuit a credential's keys may feed: the outcome of resolving a
+/// ZK-enabled credential's issuer-key and device-key algorithms against
+/// the catalog (issue #78's ZK item).
+#[derive(Debug)]
+pub struct AlgResolution {
+    /// The active circuit ids that serve the credential's algorithm pair,
+    /// per declared system, in declaration order — what the issuance
+    /// logs name on success.
+    pub serving: Vec<String>,
+}
+
+/// Whether one active circuit serves a credential whose issuer signs
+/// `issuer` and whose device key signs `device` (both JOSE names).
+/// Applies go-zk-circuits' consumer rules (`docs/algorithms.md`):
+///
+/// - absent `issuerAlg`/`deviceAlg` = a pre-transition entry: ESP256;
+/// - an identifier this build does not speak is a refusal, never a
+///   silent non-match;
+/// - a MIXED pair (issuer and device on different curves) is refused
+///   and the entry named — until go-zk-circuits #48 decides how such
+///   circuits behave, a consumer must not pick a side;
+/// - the deprecated wire identifiers stay on the wire (`-7`/`-35` in
+///   COSE headers); the catalog fields are fully-specified — the
+///   mapping between them is [`circuit_alg`]'s, never a rewrite of
+///   the header bytes a challenge digests.
+fn circuit_serves(circuit: &CircuitDescriptor, issuer: &str, device: &str) -> Result<bool> {
+    let issuer = circuit_alg(issuer)?;
+    let device = circuit_alg(device)?;
+    // The transition rule: absent = ESP256 (a pre-transition catalog
+    // entry or a mirror that drops unknown members).
+    let declared_issuer = circuit.issuer_alg.as_deref().unwrap_or("ESP256");
+    let declared_device = circuit.device_alg.as_deref().unwrap_or("ESP256");
+    for declared in [declared_issuer, declared_device] {
+        // Refuse what this build does not know — the entry's constraint
+        // is real, and reading it as ESP256 would mint a credential no
+        // circuit of THIS build proves.
+        if !matches!(declared, "ESP256" | "ESP384") {
+            return Err(Error::new(
+                code::CATALOG_INVALID,
+                format!(
+                    "circuit {:?} declares algorithm {declared:?}, outside the vocabulary this build speaks (ESP256, ESP384) — refusing rather than guessing",
+                    circuit.id
+                ),
+            ));
+        }
+    }
+    // The mixed pair: named and refused, never picked from.
+    if declared_issuer != declared_device {
+        return Err(Error::new(
+            code::CATALOG_INVALID,
+            format!(
+                "circuit {:?} declares a mixed pair (issuer {declared_issuer}, device {declared_device}) — refusing until go-zk-circuits #48 decides how such circuits behave",
+                circuit.id
+            ),
+        ));
+    }
+    Ok(declared_issuer == issuer && declared_device == device)
+}
+
+/// Resolve a ZK-enabled credential's key algorithms against the catalog
+/// (issue #78's ZK item): every declared system must carry at least one
+/// active circuit that proves this issuer's signature and binds this
+/// device key. A credential minted against a circuit that takes other
+/// curves fails opaquely in the wallet's hands at presentation time —
+/// exactly the failure class the fail-closed catalog rules exist to
+/// prevent, so every answer-less direction is a refusal (there is no
+/// pin to stand in: the algorithms are facts about the keys, not
+/// deployment choices).
+///
+/// `issuer_alg` is the signing key's JOSE name ([`crate::signer::Signer::alg`]);
+/// `device_crv` is the device/holder key's JWK curve (the mapping to the
+/// vocabulary runs inside, so a plain credential with an exotic holder
+/// key never reaches it).
+pub fn resolve_algs(
+    manifest: Option<&CircuitManifest>,
+    zk_systems: &[String],
+    doctype: &str,
+    issuer_alg: &str,
+    device_crv: &str,
+) -> Result<AlgResolution> {
+    // 1. Not asking: a plain credential never resolves.
+    if zk_systems.is_empty() {
+        return Ok(AlgResolution {
+            serving: Vec::new(),
+        });
+    }
+    let device_alg = crate::signer::alg_for_curve(device_crv)?;
+    // 2. No source configured: a ZK-enabled credential cannot be served.
+    let Some(manifest) = manifest else {
+        return Err(Error::new(
+            code::CONFIGURATION,
+            format!(
+                "credential {doctype:?} declares zk_systems {zk_systems:?} but no circuit catalog source is configured — the key algorithms cannot be checked against any circuit"
+            ),
+        ));
+    };
+    let mut serving = Vec::new();
+    for system in zk_systems {
+        let circuits = manifest.active_circuits(system, doctype);
+        if circuits.is_empty() {
+            if !manifest.knows_system(system) {
+                return Err(Error::new(
+                    code::CONFIGURATION,
+                    format!(
+                        "credential {doctype:?} declares zk_system {system:?} but the circuit catalog carries no circuit naming it"
+                    ),
+                ));
+            }
+            return Err(Error::new(
+                code::CATALOG_INVALID,
+                format!("no active circuit for zk system {system:?} and doctype {doctype:?}"),
+            ));
+        }
+        // Every active circuit must be knowable to this build (an
+        // unknown identifier anywhere is a live refusal), and at least
+        // one must serve the credential's pair.
+        let mut system_serves = false;
+        let mut takes: Vec<String> = Vec::new();
+        for circuit in circuits {
+            if circuit_serves(circuit, issuer_alg, device_alg)? {
+                system_serves = true;
+                serving.push(circuit.id.clone());
+            } else {
+                takes.push(format!(
+                    "{} / {}",
+                    circuit.issuer_alg.as_deref().unwrap_or("ESP256"),
+                    circuit.device_alg.as_deref().unwrap_or("ESP256")
+                ));
+            }
+        }
+        if !system_serves {
+            return Err(Error::new(
+                code::CATALOG_INVALID,
+                format!(
+                    "credential {doctype:?} (issuer {issuer_alg}, device key {device_alg}) has no active circuit in zk system {system:?}: the circuits take {}",
+                    takes.join(", ")
+                ),
+            ));
+        }
+    }
+    Ok(AlgResolution { serving })
 }

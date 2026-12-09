@@ -207,6 +207,7 @@ pub fn verify_private_key_jwt(
     expected_aud: &url::Url,
     now: i64,
     leeway_secs: i64,
+    accepted_algs: &[String],
 ) -> Result<()> {
     // RFC 7523 §3: the client may be identified by the assertion's iss
     // alone — the suite's token requests carry no client_id form param.
@@ -249,13 +250,14 @@ pub fn verify_private_key_jwt(
         &b64u_decode(h).map_err(|_| Error::new(code::INVALID_INPUT, "assertion header"))?,
     )
     .map_err(|e| Error::new(code::INVALID_INPUT, format!("assertion header: {e}")))?;
-    if header.get("alg").and_then(Value::as_str) != Some(siros_issuer_core::signer::JWS_ALG) {
+    if !header
+        .get("alg")
+        .and_then(Value::as_str)
+        .is_some_and(|alg| accepted_algs.iter().any(|a| a == alg))
+    {
         return Err(Error::new(
             code::INVALID_INPUT,
-            format!(
-                "assertion alg is not {}",
-                siros_issuer_core::signer::JWS_ALG
-            ),
+            format!("assertion alg is none of {accepted_algs:?} (as advertised)"),
         ));
     }
 

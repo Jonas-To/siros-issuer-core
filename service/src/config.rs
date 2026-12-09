@@ -393,7 +393,7 @@ pub struct ZkCircuitsCfg {
     pub static_dir: Option<std::path::PathBuf>,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SigningCfg {
     /// Path to the SD-JWT signing key (JWK JSON). Absent: an ephemeral
@@ -435,6 +435,52 @@ pub struct SigningCfg {
     /// (`metadata_jwk_path` or `metadata_pkcs11`).
     #[serde(default)]
     pub metadata_cert_chain_path: Option<std::path::PathBuf>,
+    /// The signature algorithms the proof, DPoP, client-assertion and
+    /// attestation endpoints ACCEPT from wallets and clients (issue
+    /// #78): advertised verbatim in the issuer and AS metadata
+    /// (`proof_signing_alg_values_supported`,
+    /// `dpop_signing_alg_values_supported`, the client-attestation
+    /// lists). JOSE names from this build's vocabulary (ES256, ES384).
+    /// NOT the credential signing algorithm — that is the signing key's
+    /// own curve, never configured apart from it. Default: both.
+    #[serde(default = "default_accepted_algs")]
+    pub accepted_algs: Vec<String>,
+    /// The curve of the ephemeral development signing key generated when
+    /// no `jwk_path` and no `pkcs11` are configured (issue #78): "P-256"
+    /// (the default) or "P-384" — a development-only knob; restarts
+    /// rotate the key either way.
+    #[serde(default = "default_dev_key_curve")]
+    pub dev_key_curve: String,
+}
+
+/// The accepted-algs default (issue #78): this build's full vocabulary —
+/// the verification paths accept both, and the metadata advertises both.
+fn default_accepted_algs() -> Vec<String> {
+    vec!["ES256".to_owned(), "ES384".to_owned()]
+}
+
+fn default_dev_key_curve() -> String {
+    "P-256".to_owned()
+}
+
+/// The struct-level default agrees with the serde field defaults
+/// (issue #78): a config without a `[signing]` section accepts both
+/// algorithms and develops on P-256 — every construction route the
+/// same posture.
+impl Default for SigningCfg {
+    fn default() -> Self {
+        Self {
+            jwk_path: None,
+            pkcs11: None,
+            request_encryption_jwk_path: None,
+            cert_chain_path: None,
+            metadata_jwk_path: None,
+            metadata_pkcs11: None,
+            metadata_cert_chain_path: None,
+            accepted_algs: default_accepted_algs(),
+            dev_key_curve: default_dev_key_curve(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -856,6 +902,30 @@ impl Config {
                     chain.display()
                 )));
             }
+        }
+        // Issue #78: the accepted-algs allowlist is this build's
+        // vocabulary, never wider (what is advertised is what the
+        // endpoints verify — a metadata lie is its own bug class), and
+        // never empty (an issuer that accepts nothing accepts no
+        // client).
+        if self.signing.accepted_algs.is_empty() {
+            return Err(Error::configuration(
+                "signing.accepted_algs must name at least one of ES256, ES384",
+            ));
+        }
+        for alg in &self.signing.accepted_algs {
+            if !siros_issuer_core::signer::JWS_ALGS.contains(&alg.as_str()) {
+                return Err(Error::configuration(format!(
+                    "signing.accepted_algs entry {alg:?} is none of {:?} (this build's verification vocabulary)",
+                    siros_issuer_core::signer::JWS_ALGS
+                )));
+            }
+        }
+        if !matches!(self.signing.dev_key_curve.as_str(), "P-256" | "P-384") {
+            return Err(Error::configuration(format!(
+                "signing.dev_key_curve {:?} is none of P-256, P-384",
+                self.signing.dev_key_curve
+            )));
         }
         if self.session.default_ttl_seconds == 0
             || self.session.default_ttl_seconds > self.session.max_ttl_seconds

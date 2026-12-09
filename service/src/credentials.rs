@@ -229,16 +229,20 @@ fn jwk_thumbprint(jwk: &jose_rs::jwk::Jwk) -> Result<String> {
 pub struct CredentialSignerProxy(pub Arc<HotSigning>);
 
 impl siros_issuer_core::signer::Signer for CredentialSignerProxy {
-    fn sign_es256(
+    fn alg(&self) -> &'static str {
+        self.0.snapshot().credential.alg()
+    }
+
+    fn sign(
         &self,
         header: &jose_rs::JoseHeader,
         payload: &[u8],
     ) -> siros_issuer_core::Result<String> {
-        self.0.snapshot().credential.sign_es256(header, payload)
+        self.0.snapshot().credential.sign(header, payload)
     }
 
-    fn sign_es256_raw(&self, tbs: &[u8]) -> siros_issuer_core::Result<Vec<u8>> {
-        self.0.snapshot().credential.sign_es256_raw(tbs)
+    fn sign_raw(&self, tbs: &[u8]) -> siros_issuer_core::Result<Vec<u8>> {
+        self.0.snapshot().credential.sign_raw(tbs)
     }
 
     fn public_jwk(&self) -> siros_issuer_core::Result<jose_rs::jwk::Jwk> {

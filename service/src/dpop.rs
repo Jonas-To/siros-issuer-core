@@ -68,6 +68,10 @@ pub struct DpopValidator {
     window_secs: i64,
     /// The replay backend: per-process by default, shared for replicas.
     replay: std::sync::Arc<dyn DpopReplayStore>,
+    /// The accepted proof algorithms (issue #78): the deployment's
+    /// configured allowlist — what validate accepts and the AS metadata
+    /// advertises verbatim.
+    accepted_algs: Vec<String>,
 }
 
 /// A validated DPoP proof.
@@ -78,17 +82,26 @@ pub struct DpopVerified {
 }
 
 impl DpopValidator {
-    pub fn new(window_secs: i64) -> Self {
-        Self::with_backend(window_secs, std::sync::Arc::new(MemoryReplayStore::new()))
+    pub fn new(window_secs: i64, accepted_algs: Vec<String>) -> Self {
+        Self::with_backend(
+            window_secs,
+            std::sync::Arc::new(MemoryReplayStore::new()),
+            accepted_algs,
+        )
     }
 
     /// Multi-replica deployments: the shared backend (the step-back
     /// review's #2 — vc's cacheService class). The backend's claim is
     /// the atomicity point.
-    pub fn with_backend(window_secs: i64, replay: std::sync::Arc<dyn DpopReplayStore>) -> Self {
+    pub fn with_backend(
+        window_secs: i64,
+        replay: std::sync::Arc<dyn DpopReplayStore>,
+        accepted_algs: Vec<String>,
+    ) -> Self {
         Self {
             window_secs,
             replay,
+            accepted_algs,
         }
     }
 
@@ -125,13 +138,12 @@ impl DpopValidator {
                 format!("DPoP typ {:?} is not dpop+jwt", header.typ),
             ));
         }
-        if header.alg != siros_issuer_core::signer::JWS_ALG {
+        if !self.accepted_algs.contains(&header.alg) {
             return Err(Error::new(
                 code::INVALID_INPUT,
                 format!(
-                    "DPoP alg {} is not {} (as advertised)",
-                    header.alg,
-                    siros_issuer_core::signer::JWS_ALG
+                    "DPoP alg {} is none of {:?} (as advertised)",
+                    header.alg, self.accepted_algs
                 ),
             ));
         }

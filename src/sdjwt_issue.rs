@@ -193,7 +193,9 @@ pub fn issue(signer: &dyn crate::signer::Signer, spec: &IssueSpec) -> Result<Iss
         top.insert("cnf".into(), json!({ "jwk": public }));
     }
 
-    let mut header = JoseHeader::new(crate::signer::JWS_ALG);
+    // Issue #78: the key's own algorithm — a P-384 signing key issues
+    // ES384 SD-JWTs (the metadata advertises the same from the signer).
+    let mut header = JoseHeader::new(signer.alg());
     header.typ = Some(spec.typ.to_owned());
     header.kid = signer.public_jwk()?.kid.clone();
     if !spec.x5c_der.is_empty() {
@@ -206,7 +208,7 @@ pub fn issue(signer: &dyn crate::signer::Signer, spec: &IssueSpec) -> Result<Iss
     }
     let payload = serde_json::to_vec(&claims)
         .map_err(|e| Error::invalid_input(format!("claims serialize: {e}")))?;
-    let jwt = signer.sign_es256(&header, &payload)?;
+    let jwt = signer.sign(&header, &payload)?;
     Ok(Issued { jwt, disclosures })
 }
 

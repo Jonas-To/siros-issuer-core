@@ -212,6 +212,12 @@ pub async fn credential_issuer_metadata(
         // The ARF disclosure policies (gap 3): per-credential, absent
         // by default (the conformance closed set).
         &state.disclosure_policies,
+        // Issue #78: the signing list is the credential key's own
+        // algorithm; the proof lists are the configured allowlist.
+        &siros_issuer_core::oid4vci::AlgAdvertisement {
+            signing_alg: signing.credential.alg().to_owned(),
+            accepted: state.accepted_algs.clone(),
+        },
     )
     .expect("a validated issuer base URL and catalog cannot fail generation");
 
@@ -256,9 +262,13 @@ pub async fn credential_issuer_metadata(
 pub async fn oauth_authorization_server(
     State(state): State<AppState>,
 ) -> Json<siros_issuer_core::oid4vci::AuthorizationServerMetadata> {
-    let mut metadata =
-        siros_issuer_core::oid4vci::authorization_server_metadata(&state.issuer_base)
-            .expect("a validated issuer base URL cannot fail generation");
+    let mut metadata = siros_issuer_core::oid4vci::authorization_server_metadata(
+        &state.issuer_base,
+        // Issue #78: the DPoP list is the configured allowlist the
+        // token endpoint verifies — advertised verbatim.
+        &state.accepted_algs,
+    )
+    .expect("a validated issuer base URL cannot fail generation");
     // RFC 8414's grant_types_supported: the third grant (gap 1) is
     // advertised only when the deployment enables it — never a wider
     // metadata lie (the #4 principle).
@@ -274,7 +284,7 @@ pub async fn oauth_authorization_server(
         metadata.advertise_private_key_jwt();
     }
     if state.wallet_attestation.is_some() {
-        metadata.advertise_client_attestation();
+        metadata.advertise_client_attestation(&state.accepted_algs);
     }
     if state.pre_authorized_client_auth == crate::config::PreAuthorizedClientAuth::Optional {
         metadata.advertise_public_clients();
@@ -341,7 +351,9 @@ pub async fn jwks(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
     // HSM session surfaces as a 503 with the stable code.
     match state.signing_snapshot().credential.public_jwk() {
         Ok(mut public) => {
-            public.alg = Some(siros_issuer_core::signer::JWS_ALG.to_owned());
+            // Issue #78: the published alg is the key's own (JwkSigner
+            // and the PKCS#11 provider both derive it from the curve).
+            public.alg = Some(state.signing_snapshot().credential.alg().to_owned());
             (StatusCode::OK, Json(json!({"keys": [public]})))
         }
         Err(error) => (
@@ -640,6 +652,7 @@ pub async fn token(
                         &state.issuer_base,
                         now,
                         60,
+                        &state.accepted_algs,
                     )
                     .map_err(|e| oauth_err(client_auth_failure(e)))?;
                 }
@@ -1256,8 +1269,14 @@ async fn credential_inner(
                 // Final §7.1/§7.2.2: the proof binds the session's
                 // rotated nonce OR any LIVE public nonce (the ring — a
                 // concurrent wallet's mint does not kill another's).
-                let mut verified =
-                    verify_jwt_proof(jwt, &state.issuer_base, &session_nonce, now, 60);
+                let mut verified = verify_jwt_proof(
+                    jwt,
+                    &state.issuer_base,
+                    &session_nonce,
+                    now,
+                    60,
+                    &state.accepted_algs,
+                );
                 if verified.is_err() {
                     let ring = state
                         .public_nonces
@@ -1267,7 +1286,14 @@ async fn credential_inner(
                         if now.saturating_sub(*minted_at) > state.c_nonce_ttl_seconds {
                             continue; // stale slot (the ring's soft expiry)
                         }
-                        verified = verify_jwt_proof(jwt, &state.issuer_base, nonce, now, 60);
+                        verified = verify_jwt_proof(
+                            jwt,
+                            &state.issuer_base,
+                            nonce,
+                            now,
+                            60,
+                            &state.accepted_algs,
+                        );
                         if verified.is_ok() {
                             break;
                         }
@@ -1279,18 +1305,24 @@ async fn credential_inner(
             // a batch (vc `ExtractAllJWKs`); the signature is checked
             // against the x5c leaf (self-consistency — trust in the
             // attestation issuer is the policy layer's, mirroring vc).
-            "attestation" => {
-                verify_attestation_proof_all(jwt, &state.issuer_base, &session_nonce, now, 60)
-                    .or_else(|_| {
-                        verify_attestation_proof_all(
-                            jwt,
-                            &state.issuer_base,
-                            &public_nonce,
-                            now,
-                            60,
-                        )
-                    })
-            }
+            "attestation" => verify_attestation_proof_all(
+                jwt,
+                &state.issuer_base,
+                &session_nonce,
+                now,
+                60,
+                &state.accepted_algs,
+            )
+            .or_else(|_| {
+                verify_attestation_proof_all(
+                    jwt,
+                    &state.issuer_base,
+                    &public_nonce,
+                    now,
+                    60,
+                    &state.accepted_algs,
+                )
+            }),
             other => {
                 return Err(credential_err(
                     &state,
@@ -2321,6 +2353,22 @@ async fn issue_sdjwt_entry(
     // header and the signing key come from the same snapshot — the
     // credential it signs is whole, never a mixed-set signature.
     let signing = state.signing_snapshot();
+    // Issue #78's ZK item: a ZK-enabled credential's key algorithms must
+    // have a circuit — the issuer's signing algorithm and the holder
+    // key's curve, checked against the catalog's issuerAlg/deviceAlg
+    // (go-zk-circuits' consumer rules). A credential minted against a
+    // circuit that takes other curves fails opaquely in the wallet's
+    // hands at presentation time — refuse here, at issuance.
+    if let Some((_, rulebook)) = state.rulebook_for(&record.credential_configuration_id) {
+        siros_issuer_core::zk::resolve_algs(
+            state.circuit_manifest.as_deref(),
+            &rulebook.zk_systems,
+            &record.credential_configuration_id,
+            signing.credential.alg(),
+            holder_jwk.crv.as_deref().unwrap_or_default(),
+        )
+        .map_err(|e| credential_err(state, &e))?;
+    }
     // The unique-entry reservation (issue #69 / vc #854): the LAST step
     // before signing. A conflict answers by the entry's direction;
     // the record keeps once the credential is signed, and a signing
@@ -2421,7 +2469,7 @@ async fn issue_mdoc_entries(
     Vec<CredentialEntry>,
     Option<siros_issuer_core::oid4vci::CredentialMetadata>,
 )> {
-    use siros_issuer_core::mdoc_issue::{cose_key_p256, MsoBuilder, Validity};
+    use siros_issuer_core::mdoc_issue::{cose_key, MsoBuilder, Validity};
     use siros_issuer_core::zk::SaltPolicy;
 
     // Fail closed: no revocation handle, no credential (design §9.1) —
@@ -2639,10 +2687,27 @@ async fn issue_mdoc_entries(
     }
     // The allocated status index rides the response-level credential
     // metadata (the mdoc analogue of the SD-JWT status claim).
-    let device_key = cose_key_p256(&device_jwk).map_err(|e| credential_err(state, &e))?;
+    // Issue #78: the device key may be P-256 or P-384 — the COSE key
+    // carries the curve the wallet's JWK declared.
+    let device_key = cose_key(&device_jwk).map_err(|e| credential_err(state, &e))?;
     // One signing generation (issue #61): the mdoc's key and its
     // x5chain come from the same snapshot.
     let signing = state.signing_snapshot();
+    // Issue #78's ZK item: the issuer's signing algorithm and the
+    // device key's curve must have a circuit (the catalog's
+    // issuerAlg/deviceAlg) — a ZK-enabled credential minted against a
+    // circuit that takes other curves fails opaquely at presentation
+    // time; refuse at issuance, naming what the circuits take.
+    if let Some((_, rulebook)) = state.rulebook_for(&record.credential_configuration_id) {
+        siros_issuer_core::zk::resolve_algs(
+            state.circuit_manifest.as_deref(),
+            &rulebook.zk_systems,
+            &record.credential_configuration_id,
+            signing.credential.alg(),
+            device_jwk.crv.as_deref().unwrap_or_default(),
+        )
+        .map_err(|e| credential_err(state, &e))?;
+    }
     // Batch entries: 3600-aligned validityInfo (see issue_sdjwt_entry —
     // the suite's batch time-claim acceptance); single: 300 bucket.
     let validity = Validity::rounded(

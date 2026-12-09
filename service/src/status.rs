@@ -186,7 +186,11 @@ impl SirosStatusClient {
             "exp": now + ttl_seconds,
             "jti": format!("{kid}{}", now),
         });
-        let mut header = jose_rs::JoseHeader::new(siros_issuer_core::signer::JWS_ALG);
+        // Issue #78: the assertion signs with the key's own algorithm
+        // (a P-384 key signs ES384 — the AS's client-assertion
+        // verification keys on the header's key material, which carries
+        // the curve).
+        let mut header = jose_rs::JoseHeader::new(self.signer.alg());
         header.kid = Some(kid);
         // Embed the public JWK (RFC 7523 §3 / the AS's clientassertion
         // verifies against the header's key material — jwk or x5c; a bare
@@ -196,7 +200,7 @@ impl SirosStatusClient {
             Some(serde_json::to_value(&public).map_err(|e| Error::invalid_input(e.to_string()))?);
         let payload =
             serde_json::to_vec(&claims).map_err(|e| Error::invalid_input(e.to_string()))?;
-        self.signer.sign_es256(&header, &payload)
+        self.signer.sign(&header, &payload)
     }
 
     async fn access_token(&self) -> Result<String> {

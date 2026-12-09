@@ -75,7 +75,7 @@ fn assert_signs_under(signer: &dyn Signer, key: &p256::ecdsa::VerifyingKey, kid:
     let jwk = signer.public_jwk().expect("public jwk");
     assert_eq!(jwk.kid.as_deref(), Some(kid));
     let jws = signer
-        .sign_es256(&jose_rs::JoseHeader::new("ES256"), b"{}")
+        .sign(&jose_rs::JoseHeader::new("ES256"), b"{}")
         .expect("signs");
     jose_rs::jws::compact::verify_with_jwk(&jwk, &jws).expect("verifies under the public JWK");
     let (input, signature) = jws.rsplit_once('.').expect("compact JWS");

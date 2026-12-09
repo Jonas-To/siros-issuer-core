@@ -20,8 +20,8 @@ use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 
 pub use circuit::{
-    resolve_salt, CircuitDescriptor, CircuitManifest, SaltResolution, SystemConstraints,
-    PARAM_SALT_BYTES, STATUS_ACTIVE,
+    circuit_alg, resolve_algs, resolve_salt, AlgResolution, CircuitDescriptor, CircuitManifest,
+    SaltResolution, SystemConstraints, PARAM_SALT_BYTES, STATUS_ACTIVE,
 };
 
 /// The lower and upper bounds a catalog-published salt length may take

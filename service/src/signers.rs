@@ -6,7 +6,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use siros_issuer_core::signer::{JwkSigner, Signer, JWS_ALG};
+use siros_issuer_core::signer::{JwkSigner, Signer};
 use siros_issuer_core::{Error, Result};
 
 use crate::api::MetadataSigner;
@@ -43,10 +43,14 @@ pub fn from_config_with_tokens(tokens: &mut Pkcs11Tokens, signing: &SigningCfg) 
         Some(signer) => signer,
         None => {
             tracing::warn!(
-                "no signing.jwk_path configured: an ephemeral dev key signs this process's \
-                 credentials; restarts rotate the key — development only"
+                "no signing.jwk_path configured: an ephemeral dev key ({}) signs this process's \
+                 credentials; restarts rotate the key — development only",
+                signing.dev_key_curve
             );
-            let jwk = jose_rs::jwk::generate_ec("P-256")
+            // Issue #78: the dev key's curve is configurable (a
+            // deployment exercising the ES384 path generates a P-384
+            // key); the algorithm follows the curve, as with every key.
+            let jwk = jose_rs::jwk::generate_ec(&signing.dev_key_curve)
                 .map_err(|e| Error::configuration(format!("keygen: {e}")))?;
             Arc::new(jwk_signer(jwk)?)
         }
@@ -122,8 +126,13 @@ fn configured(
 }
 
 fn jwk_signer(mut jwk: jose_rs::jwk::Jwk) -> Result<JwkSigner> {
+    // Issue #78: the algorithm comes from the key's curve — a JWK with
+    // no `alg` gets its curve's own (P-256 → ES256, P-384 → ES384);
+    // JwkSigner::new refuses a claimed `alg` that disagrees with the
+    // curve, so a mislabeled key never signs under a false name.
     if jwk.alg.is_none() {
-        jwk.alg = Some(JWS_ALG.to_owned());
+        let crv = jwk.crv.clone().unwrap_or_default();
+        jwk.alg = Some(siros_issuer_core::signer::alg_for_curve(&crv)?.to_owned());
     }
     if jwk.kid.is_none() {
         jwk.kid = Some(auth::thumbprint(&jwk).map_err(|e| Error::configuration(e.to_string()))?);
@@ -153,8 +162,8 @@ pub(crate) fn chain(name: &str, path: &Path, signer: &dyn Signer) -> Result<Vec<
     let leaf = chain
         .first()
         .ok_or_else(|| refuse("contains no certificates".to_owned()))?;
-    let leaf = auth::leaf_verifying_key(leaf)
-        .and_then(|key| auth::leaf_to_jwk(&key))
+    let leaf = auth::LeafKey::leaf_verifying_key(leaf)
+        .and_then(|key| key.to_jwk())
         .and_then(|jwk| auth::thumbprint(&jwk))
         .map_err(|e| refuse(e.to_string()))?;
     if leaf != auth::thumbprint(&signer.public_jwk()?).map_err(|e| refuse(e.to_string()))? {

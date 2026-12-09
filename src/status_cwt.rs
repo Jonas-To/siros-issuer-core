@@ -17,7 +17,7 @@
 //! ```text
 //! CWT          = #6.18(COSE_Sign1)                     (tagged, §5.2)
 //! COSE_Sign1   = [ protected, {}, payload, signature ]
-//! protected    = { 1: -7 (ES256), 16: "application/statuslist+cwt" }
+//! protected    = { 1: -7|-35 (the signer's alg), 16: "application/statuslist+cwt" }
 //! payload      = { 2: sub (REQUIRED — the list URI, == the
 //!                     Referenced Token's status uri),
 //!                  6: iat, 4?: exp,
@@ -25,7 +25,7 @@
 //!                  65533: { "bits": 1|2|4|8,          (TEXT keys, §4.3)
 //!                           "lst": raw zlib bytes,
 //!                           "aggregation_uri"?: tstr } }
-//! signature    = ES256 over Sig_structure ["Signature1", protected, h'', payload]
+//! signature    = the signer's alg over Sig_structure ["Signature1", protected, h'', payload]
 //! ```
 //!
 //! ES256 only — the one alg this issuer's COSE surface speaks (the
@@ -156,12 +156,13 @@ pub fn status_list_cwt(signer: &dyn Signer, spec: &StatusListCwt<'_>) -> Result<
     claims.push((Cbor::Integer(CLAIM_STATUS_LIST.into()), tmap(status_list)));
     let payload = enc(&tmap(claims))?;
 
-    // Protected: { alg: ES256, typ: application/statuslist+cwt } —
-    // §5.2's example shape (kid, when given, rides UNPROTECTED).
+    // Protected: { alg, typ: application/statuslist+cwt } — §5.2's example
+    // shape (kid, when given, rides UNPROTECTED). Issue #78: the alg is
+    // the signer's own (-7 for an ES256 key, -35 for ES384).
     let protected_bytes = enc(&tmap(vec![
         (
             Cbor::Integer(HEADER_ALG.into()),
-            Cbor::Integer((-7i64).into()),
+            Cbor::Integer(crate::signer::cose_alg(signer.alg())?.into()),
         ),
         (
             Cbor::Integer(HEADER_TYP.into()),
@@ -181,7 +182,7 @@ pub fn status_list_cwt(signer: &dyn Signer, spec: &StatusListCwt<'_>) -> Result<
         Cbor::Bytes(Vec::new()),
         Cbor::Bytes(payload.clone()),
     ]))?;
-    let signature = signer.sign_es256_raw(&sig_structure)?;
+    let signature = signer.sign_raw(&sig_structure)?;
 
     // COSE_Sign1, TAGGED (§5.2: "MUST be the tagged COSE_Sign1_Tagged
     // (18) or COSE_Mac0_Tagged (17)") — #6.18([...]).

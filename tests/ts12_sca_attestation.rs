@@ -381,6 +381,11 @@ fn metadata_wire(catalog: &Catalog) -> Value {
         true,
         // The ARF disclosure policies: none configured.
         &std::collections::BTreeMap::new(),
+        // Issue #78: the advertisement (an ES256 key, ES256 accepted).
+        &siros_issuer_core::oid4vci::AlgAdvertisement {
+            signing_alg: "ES256".to_owned(),
+            accepted: vec!["ES256".to_owned()],
+        },
     )
     .expect("metadata generates");
     serde_json::to_value(&metadata).expect("metadata serializes")

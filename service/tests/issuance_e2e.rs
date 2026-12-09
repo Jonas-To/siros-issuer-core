@@ -500,7 +500,10 @@ async fn spawn_service_with_config(
         authorization_servers: vec![],
         refresh: Arc::new(RefreshStatus::default()),
         sessions: Arc::new(MemoryStore::new()),
-        dpop: Arc::new(siros_issuer_service::dpop::DpopValidator::new(60)),
+        dpop: Arc::new(siros_issuer_service::dpop::DpopValidator::new(
+            60,
+            vec!["ES256".to_owned()],
+        )),
         public_nonces: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
         public_nonce_slots: 8,
         login_url: Some(Url::parse("http://127.0.0.1:8080/dev-portal/login").unwrap()),
@@ -564,6 +567,9 @@ async fn spawn_service_with_config(
             0,
         )),
         max_body_bytes: config.service.max_body_bytes,
+        // Issue #78: the test posture — the ES256-only accepted list
+        // (the proofs this harness mints are ES256).
+        accepted_algs: vec!["ES256".to_owned()],
         // D12: the fixture default (the threshold; 0 would disable
         // the grinding lockout under test).
         tx_code_max_attempts: config.session.tx_code_max_attempts,
@@ -7662,8 +7668,8 @@ async fn concurrent_public_nonces_coexist() {
 async fn the_replay_backend_shares_across_validators() {
     use siros_issuer_service::dpop::{DpopValidator, MemoryReplayStore};
     let shared: std::sync::Arc<MemoryReplayStore> = std::sync::Arc::new(MemoryReplayStore::new());
-    let replica_a = DpopValidator::with_backend(60, shared.clone());
-    let replica_b = DpopValidator::with_backend(60, shared.clone());
+    let replica_a = DpopValidator::with_backend(60, shared.clone(), vec!["ES256".to_owned()]);
+    let replica_b = DpopValidator::with_backend(60, shared.clone(), vec!["ES256".to_owned()]);
 
     // One DPoP proof, consumed at replica A — replayed at replica B it
     // refuses (the in-process cache of old let it pass).
@@ -7723,6 +7729,7 @@ async fn spawn_service_client_auth(
                 )),
                 siros_issuer_service::wallet_attestation::WiaMode::Either,
                 Url::parse("http://127.0.0.1:8080").unwrap(),
+                vec!["ES256".to_owned()],
             ),
         )
     });

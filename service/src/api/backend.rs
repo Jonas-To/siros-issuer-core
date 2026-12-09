@@ -47,7 +47,13 @@ fn bearer(headers: &HeaderMap, state: &AppState) -> Result<IntegratorIdentity> {
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .ok_or_else(|| Error::invalid_input("missing Bearer client assertion"))?;
-    verify_bearer_assertion(token, &state.issuer_base, now_unix(), 60)
+    verify_bearer_assertion(
+        token,
+        &state.issuer_base,
+        now_unix(),
+        60,
+        &state.accepted_algs,
+    )
 }
 
 /// Unknown and foreign sessions are indistinguishable: both refuse.

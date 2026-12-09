@@ -153,8 +153,18 @@ pub fn import_key(dir: &Path, label: &str, id: &str) -> Option<p256::ecdsa::Sign
     .then_some(secret)
 }
 
+/// SoftHSM locates its token store via the process-global
+/// SOFTHSM2_CONF, and tests run in parallel — this lock serializes the
+/// set-var + connect critical section (the session and key handle bind
+/// to their token at connect; signing never re-reads the variable, so
+/// the lock is only needed here).
+static CONF_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Connect the provider against a provisioned token.
 pub fn provider(token: &SoftHsmToken) -> Pkcs11SignerProvider {
+    let _guard = CONF_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     // SoftHSM locates its token store via SOFTHSM2_CONF.
     std::env::set_var("SOFTHSM2_CONF", token.conf_dir.join("softhsm2.conf"));
     Pkcs11SignerProvider::connect(&Pkcs11Cfg {
@@ -180,4 +190,107 @@ pub fn public_verifying_key(provider: &Pkcs11SignerProvider) -> p256::ecdsa::Ver
     sec1.extend_from_slice(&x);
     sec1.extend_from_slice(&y);
     p256::ecdsa::VerifyingKey::from_sec1_bytes(&sec1).expect("token key parses")
+}
+
+// ---- issue #78: the P-384 arm ---------------------------------------------
+//
+// The same ceremony with a P-384 key: the provider must read the
+// 97-byte CKA_EC_POINT, derive P-384/ES384 from it, and sign with the
+// ECDSA-SHA384 mechanism (kryptering validates CKA_EC_PARAMS against
+// it at handle time).
+
+/// A provisioned SoftHSM token holding a P-384 key.
+pub struct SoftHsmTokenP384 {
+    pub conf_dir: PathBuf,
+    /// The software P-384 key's public half — the oracle.
+    pub public: p384::ecdsa::VerifyingKey,
+}
+
+/// Provision a fresh token with a P-384 key, or `None` to skip.
+pub fn provision_p384() -> Option<SoftHsmTokenP384> {
+    if !which("softhsm2-util") {
+        return None;
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "siros-issuer-softhsm-p384-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_nanos()
+    ));
+    let tokens = dir.join("tokens");
+    std::fs::create_dir_all(&tokens).ok()?;
+    std::fs::write(
+        dir.join("softhsm2.conf"),
+        format!(
+            "directories.tokendir = {}\nobjectstore.backend = file\nlog.level = ERROR\n",
+            tokens.display()
+        ),
+    )
+    .ok()?;
+    if !softhsm(
+        &dir,
+        &[
+            "--init-token",
+            "--free",
+            "--label",
+            "issuer-test",
+            "--so-pin",
+            "issuer-test-so-pin",
+            "--pin",
+            PIN,
+        ],
+    ) {
+        return None;
+    }
+    let secret = import_key_p384(&dir, LABEL, "01")?;
+    Some(SoftHsmTokenP384 {
+        conf_dir: dir,
+        public: *secret.verifying_key(),
+    })
+}
+
+/// Generate a software P-384 key and import it into the token.
+fn import_key_p384(dir: &Path, label: &str, id: &str) -> Option<p384::ecdsa::SigningKey> {
+    use p384::pkcs8::EncodePrivateKey as _;
+    let secret = p384::ecdsa::SigningKey::random(&mut p384::ecdsa::signature::rand_core::OsRng);
+    let key_pem = dir.join(format!("{label}.pem"));
+    std::fs::write(
+        &key_pem,
+        secret.to_pkcs8_pem(p384::pkcs8::LineEnding::LF).ok()?,
+    )
+    .ok()?;
+    softhsm(
+        dir,
+        &[
+            "--import",
+            key_pem.to_str()?,
+            "--token",
+            "issuer-test",
+            "--label",
+            label,
+            "--id",
+            id,
+            "--pin",
+            PIN,
+        ],
+    )
+    .then_some(secret)
+}
+
+/// Connect the provider against a P-384-provisioned token.
+pub fn provider_p384(token: &SoftHsmTokenP384) -> Pkcs11SignerProvider {
+    let _guard = CONF_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    std::env::set_var("SOFTHSM2_CONF", token.conf_dir.join("softhsm2.conf"));
+    Pkcs11SignerProvider::connect(&Pkcs11Cfg {
+        module_path: MODULE.to_owned(),
+        slot_id: None,
+        pin: Some(PIN.to_owned()),
+        key_label: LABEL.to_owned(),
+        kid: KID.to_owned(),
+    })
+    .expect("the provider connects")
 }

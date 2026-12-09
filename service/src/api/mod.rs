@@ -417,6 +417,13 @@ pub struct AppState {
     pub concurrency: std::sync::Arc<crate::concurrency::ConcurrencyGauge>,
     /// D6: the explicit request body limit.
     pub max_body_bytes: usize,
+    /// The accepted signature algorithms (issue #78): the deployment's
+    /// configured allowlist for proofs, DPoP, client assertions and
+    /// attestations — what the verification paths accept and the issuer
+    /// and AS metadata advertise verbatim. NOT the credential signing
+    /// algorithm (that is the signing key's own curve, from
+    /// `signing`).
+    pub accepted_algs: Vec<String>,
     /// D12: the wrong-tx grinding threshold (the claim's lockout; 0 =
     /// unlimited).
     pub tx_code_max_attempts: u32,

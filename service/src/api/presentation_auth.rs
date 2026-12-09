@@ -57,23 +57,24 @@ fn err(error: Error) -> Response {
 }
 
 /// Adapt the service's signer (HSM-capable, design §11.1) to kryptering's
-/// `Signer` for OpenID4VP request signing: the same ES256 signature
-/// path, whatever backs it.
+/// `Signer` for OpenID4VP request signing: the same signature path as
+/// the credential signer, whatever backs it — the algorithm follows the
+/// key (issue #78: a P-384 signing key signs the request object ES384).
 struct KrypteringSignerAdapter {
     inner: std::sync::Arc<dyn siros_issuer_core::signer::Signer>,
 }
 
 impl kryptering::Signer for KrypteringSignerAdapter {
     fn algorithm(&self) -> kryptering::SignatureAlgorithm {
-        jose_rs::JwsAlgorithm::from_str(siros_issuer_core::signer::JWS_ALG)
-            .expect("ES256 is a known JWS algorithm")
+        jose_rs::JwsAlgorithm::from_str(self.inner.alg())
+            .expect("the signer's own alg is a known JWS algorithm")
             .to_crypto()
-            .expect("ES256 maps to a crypto algorithm")
+            .expect("the signer's own alg maps to a crypto algorithm")
     }
 
     fn sign(&self, data: &[u8]) -> kryptering::error::Result<Vec<u8>> {
         self.inner
-            .sign_es256_raw(data)
+            .sign_raw(data)
             .map_err(|e| kryptering::error::Error::Crypto(format!("signing: {e}")))
     }
 }
@@ -207,9 +208,16 @@ pub async fn authorization_challenge(
             ttl_secs: 300,
             vp_formats_supported: None,
             client_id: None,
+            // The DC-API caller members and TS12 transaction data ride
+            // armed requests only; this challenge flow sends none.
+            caller_client_id: None,
+            caller_nonce: None,
+            transaction_data: Vec::new(),
         },
         &signer,
-        siros_issuer_core::signer::JWS_ALG,
+        // The request object signs with the credential key's own
+        // algorithm (issue #78) — the adapter reports the same.
+        signing.credential.alg(),
         &signing.credential_chain,
         now,
     )
@@ -290,7 +298,20 @@ pub async fn authorization_challenge_response(
 
     // Trust in the presented credential: go-trust decides (design §11).
     for result in &results {
-        let query = result.verified.trust_query("issuer", "issuer");
+        // verifier-core #81: the query's subject is the leaf-derived
+        // signer, so building it can refuse (a credential with no
+        // leaf-usable identity) — a refusal fails the session exactly
+        // like a PDP denial.
+        let query = match result.verified.trust_query("issuer", "issuer") {
+            Ok(query) => query,
+            Err(e) => {
+                let _ = state.step(&record.id, SessionEvent::ErrorOccurred).await;
+                return Err(err(Error::new(
+                    code::INVALID_INPUT,
+                    format!("trust query: {e}"),
+                )));
+            }
+        };
         if let Err(e) = state.pdp.permit_presentation(&query).await {
             let _ = state.step(&record.id, SessionEvent::ErrorOccurred).await;
             return Err(err(e));

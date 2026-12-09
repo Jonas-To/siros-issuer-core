@@ -198,7 +198,7 @@ pub struct CredentialConfiguration {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub struct ProofType {
-    pub proof_signing_alg_values_supported: Vec<&'static str>,
+    pub proof_signing_alg_values_supported: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -304,6 +304,11 @@ impl Default for EndpointPaths {
 /// them from its rulebook config at startup; an empty map means no
 /// configuration advertises `auxiliary_data_supported` (the conformance
 /// profile).
+/// Eight genuinely independent inputs (the issuer's base URL, the
+/// catalog, the AS list, the paths, the auxiliary-data plans, the
+/// encryption posture, the disclosure policies, the algorithm
+/// advertisement) — the wallet.rs issuance fns carry the same allow.
+#[allow(clippy::too_many_arguments)]
 pub fn metadata_from_catalog(
     issuer_base: &Url,
     catalog: &Catalog,
@@ -312,6 +317,7 @@ pub fn metadata_from_catalog(
     auxiliary_data_plans: &BTreeMap<String, AuxiliaryDataSupported>,
     encryption_required: bool,
     disclosure_policies: &BTreeMap<String, DisclosurePolicy>,
+    algs: &AlgAdvertisement,
 ) -> Result<CredentialIssuerMetadata> {
     let credential_request_encryption = paths.request_encryption_jwk.as_ref().map(|jwk| {
         // Publish the PUBLIC members only: `d` never leaves the
@@ -367,12 +373,14 @@ pub fn metadata_from_catalog(
                 credential,
                 auxiliary_data,
                 disclosure_policies.get(&id).cloned(),
+                algs,
             ),
             MDOC_FORMAT => mdoc_configuration(
                 credential,
                 auxiliary_data,
                 disclosure_policies.get(&id).cloned(),
-            ),
+                algs,
+            )?,
             // Unreachable: the match above filtered to these two.
             _ => unreachable!("the format was just filtered"),
         };
@@ -433,6 +441,7 @@ fn sd_jwt_configuration(
     credential: &CredentialType,
     auxiliary_data: Option<&AuxiliaryDataSupported>,
     disclosure_policy: Option<DisclosurePolicy>,
+    algs: &AlgAdvertisement,
 ) -> CredentialConfiguration {
     CredentialConfiguration {
         format: SD_JWT_FORMAT,
@@ -455,13 +464,16 @@ fn sd_jwt_configuration(
             name: credential.label.clone(),
             locale: None,
         }],
+        // Issue #78: the proof lists advertise the configured allowlist
+        // (exactly what the credential endpoint verifies); the signing
+        // list is the signer key's own algorithm.
         proof_types_supported: BTreeMap::from([(
             "jwt",
             ProofType {
-                proof_signing_alg_values_supported: vec![crate::signer::JWS_ALG],
+                proof_signing_alg_values_supported: algs.accepted.clone(),
             },
         )]),
-        credential_signing_alg_values_supported: serde_json::json!([crate::signer::JWS_ALG]),
+        credential_signing_alg_values_supported: serde_json::json!([algs.signing_alg]),
         auxiliary_data_supported: auxiliary_data.cloned(),
         // EC TS12: the SCA members surface verbatim from the published
         // type metadata (issue #64) — the catalog's load validation
@@ -476,8 +488,9 @@ fn mdoc_configuration(
     credential: &CredentialType,
     auxiliary_data: Option<&AuxiliaryDataSupported>,
     disclosure_policy: Option<DisclosurePolicy>,
-) -> CredentialConfiguration {
-    CredentialConfiguration {
+    algs: &AlgAdvertisement,
+) -> Result<CredentialConfiguration> {
+    Ok(CredentialConfiguration {
         format: MDOC_FORMAT,
         disclosure_policy,
         vct: None,
@@ -496,38 +509,41 @@ fn mdoc_configuration(
             locale: None,
         }],
         // Both proof types, each with the algs the endpoint's proof
-        // path ACTUALLY accepts (ES256, and never a wider set — a
-        // metadata lie is its own bug class, the #3 lesson). The `jwt`
-        // proof is what wallet engines plan from this metadata (the
-        // credential endpoint's proof verification is format-agnostic:
-        // a JWK-bound jwt proof delivers the same device key the mdoc
-        // credential binds as a COSE Key); the `attestation` proof is
-        // the attested-key path (Appendix D.1). Attestation-only
-        // metadata makes engines that plan proofs refuse the offer
-        // mid-flow (WMP -31005 "Capability not supported", proven live
-        // on the realeyes demo — issue #4).
+        // path ACTUALLY accepts — the configured allowlist, advertised
+        // verbatim (never a wider set — a metadata lie is its own bug
+        // class, the #3 lesson). The `jwt` proof is what wallet engines
+        // plan from this metadata (the credential endpoint's proof
+        // verification is format-agnostic: a JWK-bound jwt proof
+        // delivers the same device key the mdoc credential binds as a
+        // COSE Key); the `attestation` proof is the attested-key path
+        // (Appendix D.1). Attestation-only metadata makes engines that
+        // plan proofs refuse the offer mid-flow (WMP -31005 "Capability
+        // not supported", proven live on the realeyes demo — issue #4).
         proof_types_supported: BTreeMap::from([
             (
                 "jwt",
                 ProofType {
-                    proof_signing_alg_values_supported: vec![crate::signer::JWS_ALG],
+                    proof_signing_alg_values_supported: algs.accepted.clone(),
                 },
             ),
             (
                 "attestation",
                 ProofType {
-                    proof_signing_alg_values_supported: vec![crate::signer::JWS_ALG],
+                    proof_signing_alg_values_supported: algs.accepted.clone(),
                 },
             ),
         ]),
-        // mdoc signs with COSE algorithm ids: -7 = ES256.
-        credential_signing_alg_values_supported: serde_json::json!([-7]),
+        // mdoc signs with COSE algorithm ids (issue #78): -7 = ES256,
+        // -35 = ES384 — the signer key's own algorithm, mapped.
+        credential_signing_alg_values_supported: serde_json::json!([crate::signer::cose_alg(
+            &algs.signing_alg
+        )?]),
         auxiliary_data_supported: auxiliary_data.cloned(),
         // EC TS12 rides the dc+sd-jwt attestations only (TS12 §5.1);
         // an mdoc document carries neither member.
         category: None,
         transaction_data_types: None,
-    }
+    })
 }
 
 fn claim_metadata_wire(metadata: &ClaimMetadata) -> ClaimMetadataWire {
@@ -572,12 +588,12 @@ pub struct AuthorizationServerMetadata {
     /// draft-ietf-oauth-attestation-based-client-auth-07 §10.1/§13.3:
     /// MUST be present when `attest_jwt_client_auth` is advertised.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub client_attestation_signing_alg_values_supported: Option<Vec<&'static str>>,
+    pub client_attestation_signing_alg_values_supported: Option<Vec<String>>,
     /// draft-ietf-oauth-attestation-based-client-auth-07 §10.1/§13.3.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub client_attestation_pop_signing_alg_values_supported: Option<Vec<&'static str>>,
+    pub client_attestation_pop_signing_alg_values_supported: Option<Vec<String>>,
     /// RFC 9449 DPoP.
-    pub dpop_signing_alg_values_supported: Vec<&'static str>,
+    pub dpop_signing_alg_values_supported: Vec<String>,
     /// RFC 9396 authorization details types (the suite requires
     /// openid_credential when the client requests no scope).
     pub authorization_details_types_supported: Vec<&'static str>,
@@ -604,7 +620,33 @@ pub const GRANT_AUTHORIZATION_CODE: &str = "authorization_code";
 /// it only when enabled.
 pub const GRANT_REFRESH_TOKEN: &str = "refresh_token";
 
-pub fn authorization_server_metadata(issuer_base: &Url) -> Result<AuthorizationServerMetadata> {
+/// The algorithm advertisement (issue #78): what the issuer signs with
+/// and what its endpoints accept. Two truths, two sources —
+///
+/// - `signing_alg` is the credential signer's OWN key algorithm
+///   ([`crate::signer::Signer::alg`]): `credential_signing_alg_values_
+///   supported` and every signature derive from the same key, so the
+///   advertisement and the signature cannot drift apart. It is never
+///   configured independently of the key.
+/// - `accepted` is the deployment's configured allowlist for wallet and
+///   client artifacts (proofs, DPoP, attestations, assertions),
+///   validated against [`crate::signer::JWS_ALGS`] at startup: the
+///   `proof_types_supported`, DPoP and attestation lists advertise
+///   exactly what the verification paths accept (a metadata lie is its
+///   own bug class — issue #3's lesson).
+#[derive(Clone, Debug)]
+pub struct AlgAdvertisement {
+    /// The credential signer's JOSE alg ("ES256" for a P-256 key,
+    /// "ES384" for P-384).
+    pub signing_alg: String,
+    /// The JOSE algs the proof/DPoP/attestation endpoints accept.
+    pub accepted: Vec<String>,
+}
+
+pub fn authorization_server_metadata(
+    issuer_base: &Url,
+    accepted_algs: &[String],
+) -> Result<AuthorizationServerMetadata> {
     let join = |path: &str| -> Result<Url> {
         issuer_base
             .join(path)
@@ -622,7 +664,9 @@ pub fn authorization_server_metadata(issuer_base: &Url) -> Result<AuthorizationS
         token_endpoint_auth_methods_supported: Vec::new(),
         client_attestation_signing_alg_values_supported: None,
         client_attestation_pop_signing_alg_values_supported: None,
-        dpop_signing_alg_values_supported: vec![crate::signer::JWS_ALG],
+        // Issue #78: the DPoP proof verification accepts exactly the
+        // configured allowlist — advertised verbatim.
+        dpop_signing_alg_values_supported: accepted_algs.to_vec(),
         authorization_details_types_supported: vec!["openid_credential"],
     })
 }
@@ -647,14 +691,14 @@ impl AuthorizationServerMetadata {
     /// Attestation-based client authentication is accepted at the token
     /// endpoint: advertise the method and, as draft-ietf-oauth-
     /// attestation-based-client-auth-07 §10.1 requires with it, the
-    /// algorithms for the attestation and its PoP (ES256, the one alg the
-    /// token endpoint verifies).
-    pub fn advertise_client_attestation(&mut self) {
+    /// algorithms for the attestation and its PoP — the configured
+    /// allowlist the token endpoint verifies (issue #78: ES384 may ride
+    /// alongside ES256; what is advertised is what is verified).
+    pub fn advertise_client_attestation(&mut self, accepted_algs: &[String]) {
         self.token_endpoint_auth_methods_supported
             .push(TOKEN_AUTH_ATTEST_JWT_CLIENT_AUTH);
-        self.client_attestation_signing_alg_values_supported = Some(vec![crate::signer::JWS_ALG]);
-        self.client_attestation_pop_signing_alg_values_supported =
-            Some(vec![crate::signer::JWS_ALG]);
+        self.client_attestation_signing_alg_values_supported = Some(accepted_algs.to_vec());
+        self.client_attestation_pop_signing_alg_values_supported = Some(accepted_algs.to_vec());
     }
 
     /// A token request without client authentication is accepted (the
@@ -1271,7 +1315,10 @@ pub fn signed_metadata_jws(
     let payload = serde_json::to_vec(&payload)
         .map_err(|e| crate::Error::invalid_input(format!("metadata serialization: {e}")))?;
     let public = signer.public_jwk()?;
-    let mut header = jose_rs::JoseHeader::new(crate::signer::JWS_ALG);
+    // Issue #78: the metadata signs with the metadata key's own
+    // algorithm (a P-384 key signs ES384 — the header and the signature
+    // come from the same key).
+    let mut header = jose_rs::JoseHeader::new(signer.alg());
     header.typ = Some(SIGNED_METADATA_TYP.to_owned());
     // The verification key rides the header (the suite accepts jwk or
     // x5c; the public JWK is the portable shape). `d` cannot be present:
@@ -1289,5 +1336,5 @@ pub fn signed_metadata_jws(
                 .collect(),
         );
     }
-    signer.sign_es256(&header, &payload)
+    signer.sign(&header, &payload)
 }

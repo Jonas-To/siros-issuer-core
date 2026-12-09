@@ -35,11 +35,15 @@ use sha2::{Digest as _, Sha256};
 
 /// COSE algorithm: ES256 (RFC 9053 §2).
 pub const ALG_ES256: i64 = -7;
+/// COSE algorithm: ES384 (RFC 9053 §2) — the P-384 issuer arm (issue #78).
+pub const ALG_ES384: i64 = -35;
 /// COSE header label: x5chain (RFC 9360 §2).
 pub const HEADER_X5CHAIN: i64 = 33;
-/// COSE key values (RFC 9052 §7): kty=2 (EC2), crv=1 (P-256).
+/// COSE key values (RFC 9052 §7): kty=2 (EC2), crv=1 (P-256), crv=2
+/// (P-384, issue #78).
 const KTY_EC2: i64 = 2;
 const CRV_P256: i64 = 1;
+const CRV_P384: i64 = 2;
 
 pub type Cbor = ciborium::Value;
 
@@ -259,13 +263,18 @@ impl MsoBuilder {
         let payload = enc(&Cbor::Tag(24, Box::new(Cbor::Bytes(mso_bytes.clone()))))?;
 
         // Protected: alg only (strict verifiers reject more). x5chain in
-        // the unprotected header (RFC 9360 / mdoc convention).
+        // the unprotected header (RFC 9360 / mdoc convention). Issue #78:
+        // the alg is the signer's own — -7 (ES256) for a P-256 key, -35
+        // (ES384) for P-384; the deprecated identifier stays on the wire
+        // (the circuit-catalog consumer rules: a circuit's challenge
+        // digests these exact header bytes).
+        let cose_alg = crate::signer::cose_alg(signer.alg())?;
         let protected = enc(&tmap(vec![(
             Cbor::Integer(1.into()),
-            Cbor::Integer(ALG_ES256.into()),
+            Cbor::Integer(cose_alg.into()),
         )]))?;
         let sig_structure = sig_structure_bytes(&protected, &payload);
-        let signature = signer.sign_es256_raw(&sig_structure)?;
+        let signature = signer.sign_raw(&sig_structure)?;
         let unprotected = tmap(vec![(
             Cbor::Integer(HEADER_X5CHAIN.into()),
             Cbor::Array(
@@ -378,27 +387,41 @@ impl IssuerSigned {
     }
 }
 
-/// Build a COSE_Key (map form) for a P-256 device key from its JWK.
-pub fn cose_key_p256(jwk: &jose_rs::jwk::Jwk) -> Result<Cbor> {
+/// Build a COSE_Key (map form) for a device key from its JWK: P-256 or,
+/// since issue #78, P-384 — the coordinate length follows the curve
+/// (32/48 bytes), and anything else refuses.
+pub fn cose_key(jwk: &jose_rs::jwk::Jwk) -> Result<Cbor> {
     let kty = jwk.kty.as_str();
     let (Some(x), Some(y)) = (jwk.x.as_deref(), jwk.y.as_deref()) else {
         return Err(Error::invalid_input("device JWK lacks x/y"));
     };
-    if kty != "EC" || jwk.crv.as_deref() != Some("P-256") {
-        return Err(Error::invalid_input("device key must be EC P-256"));
+    let (crv_cose, coord_len) = match jwk.crv.as_deref() {
+        Some("P-256") => (CRV_P256, 32),
+        Some("P-384") => (CRV_P384, 48),
+        other => {
+            return Err(Error::invalid_input(format!(
+                "device key curve {other:?} is none of P-256, P-384"
+            )))
+        }
+    };
+    if kty != "EC" {
+        return Err(Error::invalid_input("device key must be EC"));
     }
     let x = base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, x)
         .map_err(|_| Error::invalid_input("device JWK x not base64url"))?;
     let y = base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, y)
         .map_err(|_| Error::invalid_input("device JWK y not base64url"))?;
-    if x.len() != 32 || y.len() != 32 {
-        return Err(Error::invalid_input("device JWK x/y must be 32 bytes"));
+    if x.len() != coord_len || y.len() != coord_len {
+        return Err(Error::invalid_input(format!(
+            "device JWK x/y must be {coord_len} bytes for {}",
+            jwk.crv.as_deref().unwrap_or_default()
+        )));
     }
     // COSE_Key map (RFC 9052 §7): label 1 = kty (2 = EC2),
-    // label -1 = crv (1 = P-256), label -2 = x, label -3 = y.
+    // label -1 = crv (1 = P-256, 2 = P-384), label -2 = x, label -3 = y.
     Ok(tmap(vec![
         (Cbor::Integer(1.into()), Cbor::Integer(KTY_EC2.into())),
-        (Cbor::Integer((-1).into()), Cbor::Integer(CRV_P256.into())),
+        (Cbor::Integer((-1).into()), Cbor::Integer(crv_cose.into())),
         (Cbor::Integer((-2).into()), Cbor::Bytes(x)),
         (Cbor::Integer((-3).into()), Cbor::Bytes(y)),
     ]))

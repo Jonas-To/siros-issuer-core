@@ -79,7 +79,13 @@ fn make_evaluator(mode: WiaMode, rules: Vec<AttestationRule>) -> WalletAttestati
         trusted: "wallet-provider.example.org".to_owned(),
     });
     let policy: Arc<dyn AttestationPolicy> = Arc::new(WildcardRulesPolicy::new(rules));
-    WalletAttestationEvaluator::new(pdp, policy, mode, Url::parse(ISSUER_BASE).unwrap())
+    WalletAttestationEvaluator::new(
+        pdp,
+        policy,
+        mode,
+        Url::parse(ISSUER_BASE).unwrap(),
+        vec!["ES256".to_owned()],
+    )
 }
 
 /// The issue-#17 derivation cases' evaluator: the test PDP trusts the
@@ -95,6 +101,7 @@ fn make_evaluator_trusting(trusted: &str) -> WalletAttestationEvaluator {
         policy,
         WiaMode::Either,
         Url::parse(ISSUER_BASE).unwrap(),
+        vec!["ES256".to_owned()],
     )
 }
 

@@ -321,6 +321,7 @@ async fn run(config_path: &str) -> siros_issuer_core::Result<()> {
                             std::process::exit(1);
                         }),
                     issuer_base.clone(),
+                    config.signing.accepted_algs.clone(),
                 ),
             )
         });
@@ -381,12 +382,19 @@ async fn run(config_path: &str) -> siros_issuer_core::Result<()> {
                             )
                             .await?,
                         ),
+                        config.signing.accepted_algs.clone(),
                     ))
                 }
-                None => Arc::new(siros_issuer_service::dpop::DpopValidator::new(60)),
+                None => Arc::new(siros_issuer_service::dpop::DpopValidator::new(
+                    60,
+                    config.signing.accepted_algs.clone(),
+                )),
             };
             #[cfg(not(feature = "mongo"))]
-            let dpop = Arc::new(siros_issuer_service::dpop::DpopValidator::new(60));
+            let dpop = Arc::new(siros_issuer_service::dpop::DpopValidator::new(
+                60,
+                config.signing.accepted_algs.clone(),
+            ));
             dpop
         },
         public_nonces: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
@@ -430,6 +438,10 @@ async fn run(config_path: &str) -> siros_issuer_core::Result<()> {
             config.service.max_concurrency,
         )),
         max_body_bytes: config.service.max_body_bytes,
+        // Issue #78: the accepted-algs allowlist — what the proof, DPoP,
+        // assertion and attestation paths verify, and what the metadata
+        // advertises verbatim.
+        accepted_algs: config.signing.accepted_algs.clone(),
         tx_code_max_attempts: config.session.tx_code_max_attempts,
         // D8: the tasks' heartbeats (both set to now at startup; the
         // loops take over). D13: the request metrics instruments.

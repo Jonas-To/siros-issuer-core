@@ -93,19 +93,23 @@ impl Pkcs11Tokens {
     pub fn signer(&mut self, section: &str, cfg: &Pkcs11Cfg) -> Result<Pkcs11SignerProvider> {
         let session = self.session(section, cfg)?;
 
-        // ES256 is the one issuer algorithm (advertised everywhere);
-        // kryptering validates the key's curve (CKA_EC_PARAMS) against it
-        // at handle time.
-        let algorithm = jose_rs::JwsAlgorithm::from_str(siros_issuer_core::signer::JWS_ALG)
-            .expect("ES256 is a known JWS algorithm")
+        // The public JWK from the token (public material): the private
+        // key never leaves it. Issue #78: the token key's OWN curve names
+        // its algorithm — a P-384 key (a 97-byte point) signs ES384 via
+        // kryptering's ECDSA-SHA384 mechanism; kryptering validates the
+        // curve (CKA_EC_PARAMS) against the mechanism at handle time.
+        let public = public_jwk(section, session, &cfg.key_label, &cfg.kid)?;
+        let alg = public
+            .alg
+            .as_deref()
+            .ok_or_else(|| Error::configuration("the token key's algorithm did not resolve"))?;
+        let algorithm = jose_rs::JwsAlgorithm::from_str(alg)
+            .expect("the key's curve maps to a known JWS algorithm")
             .to_crypto()
-            .expect("ES256 maps to a crypto algorithm");
+            .expect("the key's curve maps to a crypto algorithm");
         let signer = KrypteringSigner::new(session, &cfg.key_label, algorithm)
             .map_err(|e| Error::configuration(format!("{section} key {:?}: {e}", cfg.key_label)))?;
 
-        // The public JWK from the token (public material): the private
-        // key never leaves it.
-        let public = public_jwk(section, session, &cfg.key_label, &cfg.kid)?;
         Ok(Pkcs11SignerProvider { signer, public })
     }
 
@@ -169,16 +173,25 @@ impl Pkcs11Tokens {
 }
 
 impl Signer for Pkcs11SignerProvider {
-    /// Compact ES256 JWT: kryptering digests (SHA-256) and C_Signs,
-    /// returning raw `r || s` (RFC 7515 §5.2's exact ES256 shape —
-    /// kryptering validates the 64-byte length); the compact form is
-    /// assembled here.
-    fn sign_es256(&self, header: &jose_rs::JoseHeader, payload: &[u8]) -> Result<String> {
+    /// The token key's own algorithm — derived from its curve at
+    /// provider construction (P-256 → ES256, P-384 → ES384).
+    fn alg(&self) -> &'static str {
+        match self.public.crv.as_deref() {
+            Some("P-384") => "ES384",
+            _ => "ES256",
+        }
+    }
+
+    /// Compact JWT: kryptering digests (the mechanism's hash — SHA-256
+    /// for ES256, SHA-384 for ES384) and C_Signs, returning raw
+    /// `r || s` (RFC 7515 §5.2's exact shape — kryptering validates the
+    /// length); the compact form is assembled here.
+    fn sign(&self, header: &jose_rs::JoseHeader, payload: &[u8]) -> Result<String> {
         use kryptering::Signer as _;
         // RFC 7515 §5.2: the JWS Signing Input is the ASCII
-        // `b64(header) || "." || b64(payload)` — kryptering SHA-256-prehashes
-        // and C_Signs exactly those bytes (raw `r || s` out: ES256's JWS
-        // form).
+        // `b64(header) || "." || b64(payload)` — kryptering prehashes
+        // with the mechanism the key's curve selected and C_Signs
+        // exactly those bytes (raw `r || s` out).
         let header_bytes =
             serde_json::to_vec(header).map_err(|e| Error::invalid_input(format!("{e}")))?;
         let h = siros_issuer_core::sdjwt_issue::b64u(&header_bytes);
@@ -192,10 +205,9 @@ impl Signer for Pkcs11SignerProvider {
         Ok(format!("{h}.{p}.{s}"))
     }
 
-    /// RFC 9052 Sig_structure (mdoc issuerAuth): the tbs bytes signed
-    /// raw — the same C_Sign (SHA-256 pre-hash, raw `r || s`), no JWS
-    /// envelope.
-    fn sign_es256_raw(&self, tbs: &[u8]) -> Result<Vec<u8>> {
+    /// RFC 9052 Sig_structure (mdoc issuerAuth, status CWTs): the tbs
+    /// bytes signed raw — the same C_Sign, no JWS envelope.
+    fn sign_raw(&self, tbs: &[u8]) -> Result<Vec<u8>> {
         use kryptering::Signer as _;
         self.signer
             .sign(tbs)
@@ -235,28 +247,43 @@ fn public_jwk(
     }
     let ec_point =
         ec_point.ok_or_else(|| Error::configuration("the public key has no CKA_EC_POINT"))?;
-    // SEC1 uncompressed point: 0x04 || X || Y (65 bytes for P-256). PKCS#11
-    // v2.40 publishes CKA_EC_POINT **DER-encoded** — most vendors (incl.
-    // SoftHSM) wrap it in an OCTET STRING (`04 41 <point>`); a raw point
-    // is accepted too.
+    // SEC1 uncompressed point: 0x04 || X || Y — 65 bytes for P-256, 97
+    // for P-384 (issue #78). PKCS#11 v2.40 publishes CKA_EC_POINT
+    // **DER-encoded** — most vendors (incl. SoftHSM) wrap it in an OCTET
+    // STRING (`04 41 <point>` for P-256, `04 61 <point>` for P-384); a
+    // raw point is accepted too.
     let mut point: &[u8] = ec_point.as_ref();
     if point.len() == 67 && point[0] == 0x04 && point[1] == 65 {
         point = &point[2..];
     }
+    if point.len() == 99 && point[0] == 0x04 && point[1] == 97 {
+        point = &point[2..];
+    }
     let bytes: &[u8] = point;
-    if bytes.len() != 65 || bytes[0] != 0x04 {
+    if bytes[0] != 0x04 {
         return Err(Error::configuration(
-            "the token's public key is not an uncompressed P-256 point",
+            "the token's public key is not an uncompressed EC point",
         ));
     }
-    let (x, y) = (&bytes[1..33], &bytes[33..]);
+    // The point length names the curve (32/48-byte coordinates); the
+    // curve names the algorithm — one truth, the same as every key.
+    let (crv, alg, coord_len) = match bytes.len() {
+        65 => ("P-256", "ES256", 33usize),
+        97 => ("P-384", "ES384", 49),
+        other => {
+            return Err(Error::configuration(format!(
+                "the token's public key point is {other} bytes — neither P-256 (65) nor P-384 (97)"
+            )))
+        }
+    };
+    let (x, y) = (&bytes[1..coord_len], &bytes[coord_len..]);
     serde_json::from_value(serde_json::json!({
         "kty": "EC",
-        "crv": "P-256",
+        "crv": crv,
         "x": siros_issuer_core::sdjwt_issue::b64u(x),
         "y": siros_issuer_core::sdjwt_issue::b64u(y),
         "kid": kid,
-        "alg": siros_issuer_core::signer::JWS_ALG,
+        "alg": alg,
         "use": "sig",
     }))
     .map_err(|e| Error::configuration(format!("public jwk: {e}")))

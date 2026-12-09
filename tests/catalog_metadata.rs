@@ -42,6 +42,16 @@ struct DocumentFile {
     body: serde_json::Value,
 }
 
+/// The advertisement the existing assertions pin (issue #78): an
+/// ES256 signing key, an ES256-only accepted list — the tests assert
+/// the metadata repeats it verbatim, never a wider set.
+fn es256_algs() -> siros_issuer_core::oid4vci::AlgAdvertisement {
+    siros_issuer_core::oid4vci::AlgAdvertisement {
+        signing_alg: "ES256".to_owned(),
+        accepted: vec!["ES256".to_owned()],
+    }
+}
+
 fn issuer_base() -> Url {
     Url::parse("https://issuer.example.org").unwrap()
 }
@@ -64,6 +74,7 @@ fn catalog_drives_metadata_and_configuration_ids() {
         // The ARF disclosure policies (gap 3): empty — absent everywhere
         // (the conformance shape).
         &std::collections::BTreeMap::new(),
+        &es256_algs(),
     )
     .unwrap();
 
@@ -141,6 +152,7 @@ fn proof_types_follow_the_format() {
         // The ARF disclosure policies (gap 3): empty — absent everywhere
         // (the conformance shape).
         &std::collections::BTreeMap::new(),
+        &es256_algs(),
     )
     .unwrap();
 
@@ -179,7 +191,7 @@ fn proof_types_follow_the_format() {
 /// authorization-challenge endpoint (Mode B) is absent until it lands.
 #[test]
 fn authorization_server_metadata_advertises_the_p2_surface() {
-    let metadata = authorization_server_metadata(&issuer_base()).unwrap();
+    let metadata = authorization_server_metadata(&issuer_base(), &es256_algs().accepted).unwrap();
     assert_eq!(
         metadata.grant_types_supported,
         vec![
@@ -213,8 +225,9 @@ fn authorization_server_metadata_advertises_the_p2_surface() {
 /// (§13.3) — ES256, the one alg the token endpoint verifies.
 #[test]
 fn client_attestation_advertises_method_and_alg_arrays() {
-    let mut metadata = authorization_server_metadata(&issuer_base()).unwrap();
-    metadata.advertise_client_attestation();
+    let mut metadata =
+        authorization_server_metadata(&issuer_base(), &es256_algs().accepted).unwrap();
+    metadata.advertise_client_attestation(&es256_algs().accepted);
     let wire = serde_json::to_value(&metadata).unwrap();
     assert_eq!(
         wire["token_endpoint_auth_methods_supported"],
@@ -281,6 +294,7 @@ fn session_api_identifiers_match_configuration_ids() {
         // The ARF disclosure policies (gap 3): empty — absent everywhere
         // (the conformance shape).
         &std::collections::BTreeMap::new(),
+        &es256_algs(),
     )
     .unwrap();
     for configuration_id in metadata.credential_configurations_supported.keys() {
@@ -315,6 +329,7 @@ fn credential_request_encryption_carries_only_final_schema_members() {
         // The ARF disclosure policies (gap 3): empty — absent everywhere
         // (the conformance shape).
         &std::collections::BTreeMap::new(),
+        &es256_algs(),
     )
     .unwrap();
     let cre = metadata.credential_request_encryption.expect("declared");
@@ -352,6 +367,7 @@ fn issuer_display_is_present_only_when_configured() {
             &std::collections::BTreeMap::new(),
             true,
             &std::collections::BTreeMap::new(),
+            &es256_algs(),
         )
         .unwrap();
         serde_json::to_value(&metadata).unwrap()
@@ -389,6 +405,7 @@ fn a_configured_disclosure_policy_rides_its_own_configuration() {
         &std::collections::BTreeMap::new(),
         true,
         &policies,
+        &es256_algs(),
     )
     .unwrap();
     let pid = metadata
@@ -419,6 +436,7 @@ fn a_configured_disclosure_policy_rides_its_own_configuration() {
         &std::collections::BTreeMap::new(),
         true,
         &std::collections::BTreeMap::new(),
+        &es256_algs(),
     )
     .unwrap();
     for (id, configuration) in &metadata.credential_configurations_supported {
@@ -572,4 +590,80 @@ fn a_path_into_an_undeclared_array_is_refused() {
         {"path": ["org", "representatives"]},
     ]))
     .expect("the array's own path is declared");
+}
+
+// ---- issue #78: the algorithm advertisement ------------------------------
+//
+// The two truths flow verbatim (the AlgAdvertisement contract): the
+// credential signing lists carry the SIGNER's own key algorithm (the
+// mdoc form as its COSE id), and the proof/DPoP/attestation lists
+// carry the configured allowlist exactly — a metadata lie is its own
+// bug class (issue #3's lesson), so what is advertised is what the
+// endpoints verify.
+
+/// An ES384 signing key with both algorithms accepted: every list
+/// carries exactly its truth — the credential lists ES384 (as -35 for
+/// mdoc, RFC 9053 §2), the proof and DPoP lists both algorithms.
+#[test]
+fn the_advertisement_flows_verbatim_per_surface() {
+    let (_, documents) = fixtures();
+    let catalog = build_catalog(documents).unwrap();
+    let algs = siros_issuer_core::oid4vci::AlgAdvertisement {
+        signing_alg: "ES384".to_owned(),
+        accepted: vec!["ES256".to_owned(), "ES384".to_owned()],
+    };
+    let metadata = metadata_from_catalog(
+        &issuer_base(),
+        &catalog,
+        vec![],
+        &EndpointPaths::default(),
+        &std::collections::BTreeMap::new(),
+        true,
+        &std::collections::BTreeMap::new(),
+        &algs,
+    )
+    .unwrap();
+
+    // Every credential configuration: the proof lists advertise the
+    // accepted allowlist verbatim, the signing list the key's own alg.
+    for configuration in metadata.credential_configurations_supported.values() {
+        for proof in configuration.proof_types_supported.values() {
+            assert_eq!(
+                proof.proof_signing_alg_values_supported,
+                vec!["ES256".to_owned(), "ES384".to_owned()],
+                "the proof list is the accepted allowlist, verbatim"
+            );
+        }
+        if configuration.format == "mso_mdoc" {
+            // mdoc signs with the COSE id: -35 (RFC 9053 §2).
+            assert_eq!(
+                configuration.credential_signing_alg_values_supported,
+                json!([-35]),
+                "the mdoc signing list is the key's own alg as its COSE id"
+            );
+        } else {
+            assert_eq!(
+                configuration.credential_signing_alg_values_supported,
+                json!(["ES384"]),
+                "the sd-jwt signing list is the key's own alg"
+            );
+        }
+    }
+
+    // The AS surface: the DPoP and attestation lists carry the same
+    // allowlist (what the token endpoint verifies).
+    let mut as_metadata = authorization_server_metadata(&issuer_base(), &algs.accepted).unwrap();
+    assert_eq!(
+        as_metadata.dpop_signing_alg_values_supported,
+        vec!["ES256".to_owned(), "ES384".to_owned()]
+    );
+    as_metadata.advertise_client_attestation(&algs.accepted);
+    assert_eq!(
+        as_metadata.client_attestation_signing_alg_values_supported,
+        Some(vec!["ES256".to_owned(), "ES384".to_owned()])
+    );
+    assert_eq!(
+        as_metadata.client_attestation_pop_signing_alg_values_supported,
+        Some(vec!["ES256".to_owned(), "ES384".to_owned()])
+    );
 }

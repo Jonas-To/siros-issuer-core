@@ -328,3 +328,171 @@ fn param_key_is_the_published_name() {
     // publishes; nothing here invents a private spelling.
     assert_eq!(PARAM_SALT_BYTES, "saltBytes");
 }
+
+// ---- issue #78's ZK item: the key-algorithm resolution -------------------
+//
+// Sources of truth: go-zk-circuits' docs/algorithms.md — the consumer
+// rules ("Absent means ESP256", "Refuse what you do not know", "Key
+// circuits on (system, configuration, issuerAlg, deviceAlg)", "Mixed
+// pairs" refused and named) and RFC 9864's fully-specified identifiers.
+// The live catalog publishes issuerAlg/deviceAlg on every entry (ESP256
+// throughout today); each test below pins one consumer rule, positive
+// and negative, with the refusal as a stable code.
+
+use siros_issuer_core::zk::circuit::resolve_algs;
+
+/// The live catalog's shape: an entry naming its algorithms as
+/// fully-specified identifiers (camelCase on the wire).
+fn alg_manifest(issuer_alg: &str, device_alg: &str) -> CircuitManifest {
+    serde_json::from_value(json!({
+        "circuits": [
+            {
+                "id": "longfellow-nym-auth-v1",
+                "system": "longfellow",
+                "docTypes": [DOCTYPE],
+                "published": true,
+                "status": "active",
+                "issuerAlg": issuer_alg,
+                "deviceAlg": device_alg,
+                "params": { "num_attributes": 2 }
+            }
+        ]
+    }))
+    .expect("fixture manifest parses")
+}
+
+/// A circuit declaring the credential's pair serves it: the resolution
+/// names the serving circuit.
+#[test]
+fn a_circuit_declaring_the_credentials_pair_serves_it() {
+    let m = alg_manifest("ESP256", "ESP256");
+    let r = resolve_algs(
+        Some(&m),
+        &["longfellow".to_owned()],
+        DOCTYPE,
+        "ES256",
+        "P-256",
+    )
+    .expect("an ES256 issuer with a P-256 device key resolves");
+    assert_eq!(r.serving, vec!["longfellow-nym-auth-v1".to_owned()]);
+}
+
+/// No circuit for the keys' curves: the catalog's ESP256 circuits do
+/// not serve an ES384 issuer — the refusal names what they take, so
+/// the operator sees the mismatch (never an opaque wallet-side proof
+/// failure).
+#[test]
+fn no_circuit_for_the_keys_curves_refuses_naming_what_they_take() {
+    let m = alg_manifest("ESP256", "ESP256");
+    let err = match resolve_algs(
+        Some(&m),
+        &["longfellow".to_owned()],
+        DOCTYPE,
+        "ES384",
+        "P-384",
+    ) {
+        Ok(_) => panic!("an ES384 issuer against ESP256 circuits must refuse"),
+        Err(e) => e,
+    };
+    assert_eq!(err.code, code::CATALOG_INVALID);
+    assert!(
+        err.message.contains("ESP256") && err.message.contains("ES384"),
+        "names the pair: {err}"
+    );
+}
+
+/// A mixed pair (issuer and device on different curves) is refused and
+/// the entry named — the consumer rule until go-zk-circuits #48 decides
+/// how such circuits behave; a consumer must not pick a side.
+#[test]
+fn a_mixed_pair_refuses_and_names_the_entry() {
+    let m = alg_manifest("ESP384", "ESP256");
+    let err = match resolve_algs(
+        Some(&m),
+        &["longfellow".to_owned()],
+        DOCTYPE,
+        "ES256",
+        "P-256",
+    ) {
+        Ok(_) => panic!("a mixed pair must refuse"),
+        Err(e) => e,
+    };
+    assert_eq!(err.code, code::CATALOG_INVALID);
+    assert!(
+        err.message.contains("longfellow-nym-auth-v1") && err.message.contains("mixed pair"),
+        "names the entry and the rule: {err}"
+    );
+}
+
+/// An identifier this build does not speak is refused — never read as
+/// ESP256 ("Refuse what you do not know").
+#[test]
+fn an_identifier_outside_this_builds_vocabulary_refuses() {
+    let m = alg_manifest("Ed25519", "Ed25519");
+    let err = match resolve_algs(
+        Some(&m),
+        &["longfellow".to_owned()],
+        DOCTYPE,
+        "ES256",
+        "P-256",
+    ) {
+        Ok(_) => panic!("an Ed25519 circuit must refuse under this build"),
+        Err(e) => e,
+    };
+    assert_eq!(err.code, code::CATALOG_INVALID);
+    assert!(
+        err.message.contains("Ed25519") && err.message.contains("vocabulary"),
+        "names the identifier and the rule: {err}"
+    );
+}
+
+/// Absent fields mean ESP256 — a pre-transition catalog entry (an old
+/// cached manifest, a mirror that drops unknown members) still serves
+/// an ES256/P-256 credential; the transition rule, not a refusal.
+#[test]
+fn absent_algorithm_fields_mean_esp256_during_the_transition() {
+    let m: CircuitManifest = serde_json::from_value(json!({
+        "circuits": [
+            {
+                "id": "old-cache-v1",
+                "system": "longfellow",
+                "docTypes": [DOCTYPE],
+                "published": true,
+                "status": "active",
+                "params": { "num_attributes": 2 }
+            }
+        ]
+    }))
+    .expect("the pre-transition shape parses");
+    let r = resolve_algs(
+        Some(&m),
+        &["longfellow".to_owned()],
+        DOCTYPE,
+        "ES256",
+        "P-256",
+    )
+    .expect("an absent declaration is ESP256 — the transition rule");
+    assert_eq!(r.serving, vec!["old-cache-v1".to_owned()]);
+}
+
+/// A plain credential (no zk systems) never resolves — an exotic holder
+/// key on a non-ZK credential is none of the catalog's business.
+#[test]
+fn plain_credentials_never_resolve_algorithms() {
+    let r = resolve_algs(None, &[], DOCTYPE, "ES256", "P-256")
+        .expect("an empty zk_systems list never asks");
+    assert!(r.serving.is_empty());
+}
+
+/// A ZK-enabled credential with no catalog configured refuses — the
+/// algorithms are facts about the keys, not deployment choices, so no
+/// pin can stand in (unlike the salt length).
+#[test]
+fn a_zk_credential_with_no_catalog_refuses() {
+    let err = match resolve_algs(None, &["longfellow".to_owned()], DOCTYPE, "ES256", "P-256") {
+        Ok(_) => panic!("a ZK-enabled credential with no catalog must refuse"),
+        Err(e) => e,
+    };
+    assert_eq!(err.code, code::CONFIGURATION);
+    assert!(err.message.contains("no circuit catalog"), "{err}");
+}

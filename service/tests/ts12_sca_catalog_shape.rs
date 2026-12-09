@@ -53,6 +53,12 @@ refresh_seconds = 0
         &std::collections::BTreeMap::new(),
         false,
         &std::collections::BTreeMap::new(),
+        // Issue #78: the deployment's advertisement (the gdc pins an
+        // ES256 key; the accepted list is the default posture).
+        &siros_issuer_core::oid4vci::AlgAdvertisement {
+            signing_alg: "ES256".to_owned(),
+            accepted: vec!["ES256".to_owned()],
+        },
     )
     .unwrap();
     let configurations = &metadata.credential_configurations_supported;

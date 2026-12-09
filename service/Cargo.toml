@@ -1,6 +1,6 @@
 [package]
 name = "siros-issuer-service"
-version = "0.11.0"
+version = "0.12.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -24,8 +24,10 @@ mongo = ["dep:mongodb"]
 [dependencies]
 siros-issuer-core = { path = ".." }
 # TS11 parsing, byte caps and URL policy come from the verifier core; the
-# service adds transport around them.
-siros-verifier-core = { git = "https://github.com/sirosfoundation/siros-verifier-core", tag = "v0.1.8" }
+# service adds transport around them. Pinned rev by pinned rev (AGENTS):
+# rev 3ad44b9 = verifier-core main @ the #122 ES384 squash + the #125 ZK
+# catalog-curve item (issue #78's relay note).
+siros-verifier-core = { git = "https://github.com/sirosfoundation/siros-verifier-core", rev = "3ad44b9" }
 jose-rs = { version = "0.10", default-features = false }
 aes-gcm = "0.11"
 getrandom = "0.4"
@@ -59,6 +61,9 @@ kryptering = { version = "0.7", default-features = false, features = ["rustcrypt
 cryptoki = { version = "0.12", default-features = false }
 x509-cert = "0.2"
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+# Issue #78: the P-384 half — status/attestation verification and the
+# dev-key curve; the PKCS#11 provider reads P-384 points.
+p384 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
 toml = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -87,8 +92,9 @@ tower = { version = "0.5", features = ["util"] }
 
 # testutil (wallet-side test tooling — wallet emulation, present/KB-JWT
 # construction) is a dev-only feature activation of the pinned
-# verifier-core; never a production dependency surface.
+# verifier-core; never a production dependency surface. The same pinned
+# rev as the production dependency above.
 [dev-dependencies.siros-verifier-core]
 git = "https://github.com/sirosfoundation/siros-verifier-core"
-tag = "v0.1.8"
+rev = "3ad44b9"
 features = ["testutil"]

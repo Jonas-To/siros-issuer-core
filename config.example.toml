@@ -34,6 +34,16 @@ bind = "127.0.0.1:8080"
 # [signing.metadata_pkcs11] below.
 # metadata_jwk_path = "issuer-metadata.jwk"
 # metadata_cert_chain_path = "issuer-metadata-chain.pem"
+# The signature algorithms the proof, DPoP, client-assertion and
+# attestation endpoints ACCEPT from wallets and clients (issue #78) —
+# advertised verbatim in the issuer and AS metadata. The credential
+# signing algorithm is NOT this knob: it is the signing key's own curve
+# (a P-256 key signs ES256, a P-384 key ES384). Default: both.
+# accepted_algs = ["ES256", "ES384"]
+# The curve of the ephemeral development key generated when no jwk_path
+# and no [signing.pkcs11] are configured — development only, restarts
+# rotate the key. Default "P-256"; "P-384" exercises the ES384 path.
+# dev_key_curve = "P-256"
 
 [issuance]
 credential_validity_seconds = 3600
