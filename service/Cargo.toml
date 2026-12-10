@@ -1,6 +1,6 @@
 [package]
 name = "siros-issuer-service"
-version = "0.12.2"
+version = "0.12.3"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -24,10 +24,11 @@ mongo = ["dep:mongodb"]
 [dependencies]
 siros-issuer-core = { path = ".." }
 # TS11 parsing, byte caps and URL policy come from the verifier core; the
-# service adds transport around them. Pinned rev by pinned rev (AGENTS):
-# v0.3.3 = the #122 ES384 squash + the #125 ZK catalog-curve item + the
-# #127 generic-key carriage (the OKP/AKP parse-side alignment).
-siros-verifier-core = { git = "https://github.com/sirosfoundation/siros-verifier-core", tag = "v0.3.3" }
+# service adds transport around them. Pinned rev by pinned rev (AGENTS) —
+# the rev spelling, never a movable tag (the v0.3.3 tag moved in the
+# wild; a tag spelling re-resolves silently on every fresh update):
+# 56958cb = the #122/#125/#127 line + the p521 RUSTSEC-2026-0662 fix.
+siros-verifier-core = { git = "https://github.com/sirosfoundation/siros-verifier-core", rev = "56958cb04168e68e63d3f007cd432e28f4495c2b" }
 jose-rs = { version = "0.10", default-features = false }
 aes-gcm = "0.11"
 getrandom = "0.4"
@@ -96,5 +97,5 @@ tower = { version = "0.5", features = ["util"] }
 # rev as the production dependency above.
 [dev-dependencies.siros-verifier-core]
 git = "https://github.com/sirosfoundation/siros-verifier-core"
-tag = "v0.3.3"
+rev = "56958cb04168e68e63d3f007cd432e28f4495c2b"
 features = ["testutil"]

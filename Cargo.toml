@@ -10,7 +10,7 @@ authors = ["SIROS Foundation"]
 
 [package]
 name = "siros-issuer-core"
-version = "0.12.2"
+version = "0.12.3"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -21,12 +21,14 @@ publish = false
 [dependencies]
 # Verification, TS 119 602/TS11 schema parsing and status-list formats come
 # from the verifier core; issuance never re-implements them.
-# Pinned rev by pinned rev (AGENTS). v0.3.3 = the #122 ES384 squash + the
-# #125 ZK catalog-curve item + the #127 generic-key carriage (the OKP/
-# AKP COSE_Key parse and the trust query's AKP pub retention — the
-# parse-side alignment; the verifier verifies the ECDSA pair only, and
-# so does this issuer).
-siros-verifier-core = { git = "https://github.com/sirosfoundation/siros-verifier-core", tag = "v0.3.3" }
+# Pinned rev by pinned rev (AGENTS) — the rev spelling, never a movable
+# tag: the v0.3.3 tag moved in the wild (55ac83db -> 56958cb, the p521
+# RUSTSEC-2026-0662 fix), and a tag spelling re-resolves silently on
+# every fresh update. 56958cb = the #122 ES384 squash + the #125 ZK
+# catalog-curve item + the #127 generic-key carriage + the p521 fix
+# (parse-side alignment; the verifier verifies the ECDSA pair only,
+# and so does this issuer).
+siros-verifier-core = { git = "https://github.com/sirosfoundation/siros-verifier-core", rev = "56958cb04168e68e63d3f007cd432e28f4495c2b" }
 # Same JOSE stack as the verifier (its testutil issuance primitives, ported
 # into src/sdjwt_issue.rs and src/response.rs, use these).
 jose-rs = { version = "0.10", default-features = false }
