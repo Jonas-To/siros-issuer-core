@@ -5,6 +5,12 @@ on:
     branches: [main]
   pull_request:
 
+# Least privilege (the triage review): fmt/clippy/test read the repo and
+# nothing else — the other workflows scope themselves (conformance.yml
+# documents its job-boundary write grant the same way).
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
