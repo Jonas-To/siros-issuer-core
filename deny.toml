@@ -7,6 +7,24 @@ all-features = false
 version = 2
 yanked = "deny"
 # No advisory exceptions yet. Add one only with a reason and a removal condition.
+# The two below are the scoped exceptions — each unreachable or pinned, each
+# with its removal condition:
+ignore = [
+    # rsa 0.10.0-rc.19 — Marvin Attack (RUSTSEC-2023-0071): the patched
+    # line is 0.10.0 final, but jose-rs 0.10.0 pins `rsa =0.10.0-rc.19`
+    # exactly, so the bump needs a jose-rs release. Unreachable in this
+    # issuer: every signer is EC P-256/P-384 (ES256/ES384 — issue #78)
+    # and no RSA private key material is ever loaded — jose-rs's RSA
+    # paths are dormant here. Remove when a jose-rs release ships
+    # rsa >= 0.10.0.
+    "RUSTSEC-2023-0071",
+    # crypto-bigint 0.5.5 — constant-time branches (RUSTSEC-2026-0387):
+    # the fix is >= 0.7.6, but the 0.5 line is required by
+    # elliptic-curve 0.13.8 <- p256/p384 0.13 (this workspace's own
+    # pins). The graph's 0.7 line (elliptic-curve 0.14) is 0.7.11
+    # (fixed). Remove with the p256/p384 0.14 migration.
+    "RUSTSEC-2026-0387",
+]
 
 [licenses]
 version = 2
