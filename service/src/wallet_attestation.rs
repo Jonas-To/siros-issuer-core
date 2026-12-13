@@ -399,6 +399,12 @@ struct JwksResolver {
 
 const JWKS_CACHE_TTL_SECONDS: i64 = 300;
 
+/// The JWKS body's hard ceiling (the security review): 256 KiB — a
+/// wallet provider's key set is a handful of keys; anything larger is
+/// refused BEFORE allocation (the AGENTS streaming rule: budgets
+/// before allocation, and a remote URL is hostile I/O).
+const JWKS_MAX_BYTES: u64 = 256 * 1024;
+
 impl JwksResolver {
     fn new(http: reqwest::Client) -> Self {
         Self {
@@ -448,9 +454,33 @@ impl JwksResolver {
                 format!("jwks fetch answered HTTP {}", response.status()),
             ));
         }
-        let jwks: Value = response
-            .json()
+        // The byte bound (the security review): declared size checked
+        // before allocation, streamed with a hard cap — the budget
+        // precedes the allocation, never follows it.
+        if let Some(length) = response.content_length() {
+            if length > JWKS_MAX_BYTES {
+                return Err(Error::new(
+                    code::TRANSPORT,
+                    "the provider's JWKS exceeds the byte budget",
+                ));
+            }
+        }
+        let mut body = Vec::new();
+        let mut response = response;
+        while let Some(chunk) = response
+            .chunk()
             .await
+            .map_err(|e| Error::new(code::TRANSPORT, format!("jwks read: {e}")))?
+        {
+            if (body.len() + chunk.len()) as u64 > JWKS_MAX_BYTES {
+                return Err(Error::new(
+                    code::TRANSPORT,
+                    "the provider's JWKS exceeds the byte budget",
+                ));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let jwks: Value = serde_json::from_slice(&body)
             .map_err(|e| Error::new(code::TRANSPORT, format!("jwks parse: {e}")))?;
         let mut keys = Vec::new();
         for key in jwks["keys"].as_array().cloned().unwrap_or_default() {

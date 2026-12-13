@@ -115,6 +115,16 @@ pub fn decrypt_response(jwe: &str, recipient: &Jwk) -> Result<Vec<u8>> {
     }
     let header: JoseHeader = serde_json::from_slice(&b64u_decode(parts[0])?)
         .map_err(|e| Error::invalid_input(format!("JWE header: {e}")))?;
+    // The security review: the alg is gated explicitly (only direct
+    // ECDH-ES key agreement is accepted — the one shape this issuer
+    // decrypts), and the ephemeral key carries no private material
+    // (the same gate every other JWK in this service holds).
+    if header.alg != "ECDH-ES" {
+        return Err(Error::invalid_input(format!(
+            "unsupported JWE alg {:?} — ECDH-ES only",
+            header.alg
+        )));
+    }
     let epk: Jwk = serde_json::from_value(
         header
             .extra
@@ -125,6 +135,11 @@ pub fn decrypt_response(jwe: &str, recipient: &Jwk) -> Result<Vec<u8>> {
     .map_err(|e| Error::invalid_input(format!("epk: {e}")))?;
     // The wallet-side support path: accept the key in signing form
     // (`alg: ES256`) and use it for what it is — an EC agreement key.
+    if epk.d.is_some() {
+        return Err(Error::invalid_input(
+            "the ephemeral key carries private material",
+        ));
+    }
     let mut recipient = recipient.clone();
     recipient.alg = Some("ECDH-ES".to_owned());
     let own = jose_rs::jwk::agreement::agreement_key(&recipient)
