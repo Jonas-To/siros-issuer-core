@@ -15,14 +15,33 @@ use std::time::Duration;
 use url::Url;
 
 fn main() {
-    let config_path = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "config.toml".to_owned());
+    let mut args = std::env::args();
+    let _program = args.next();
+    // Issue #83: `siros-issuer-service healthcheck` is the container
+    // probe — the scratch image carries no curl, so the binary probes
+    // its own /healthz over plain localhost HTTP (std-only: no TLS, no
+    // new deps, fully static-friendly). An optional second word is the
+    // address (deployments that bind elsewhere). Everything else is
+    // the config path, exactly as before.
+    let mut words = args;
+    match words.next().as_deref() {
+        Some("healthcheck") => {
+            let addr = words
+                .next()
+                .unwrap_or_else(|| siros_issuer_service::healthcheck::DEFAULT_ADDR.to_owned());
+            std::process::exit(siros_issuer_service::healthcheck::probe(&addr));
+        }
+        Some(config_path) => run_service(config_path),
+        None => run_service("config.toml"),
+    }
+}
+
+fn run_service(config_path: &str) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("building the tokio runtime");
-    if let Err(error) = runtime.block_on(run(&config_path)) {
+    if let Err(error) = runtime.block_on(run(config_path)) {
         eprintln!("siros-issuer-service: {error}");
         std::process::exit(1);
     }

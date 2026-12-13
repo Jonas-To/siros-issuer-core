@@ -69,7 +69,7 @@ refresh_seconds = 0
 
 # ── Production: live TS11 registry ───────────────────────────────────────
 # [catalog]
-# mirrors = ["https://registry.siros.org/schemas"]
+# mirrors = ["https://registry.siros.org/api/v1/schemas.json"]
 # refresh_seconds = 300
 
 # ── siros-status-service (P1+: allocation & revocation, design §9) ──────

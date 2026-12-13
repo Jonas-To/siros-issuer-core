@@ -11,6 +11,7 @@ pub mod config;
 pub mod credentials;
 pub mod dpop;
 pub mod fetch;
+pub mod healthcheck;
 pub mod metrics;
 #[cfg(feature = "mongo")]
 pub mod mongo_dpop;

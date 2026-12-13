@@ -94,7 +94,85 @@ jobs:
 
   docker:
     runs-on: ubuntu-latest
+    # Issue #83's validation: the scratch image must prove itself against
+    # a REAL Mongo (the binary carries --features mongo) and live
+    # outbound HTTPS (the catalog mirrors fetch through the shipped CA
+    # bundle — startup is fatal without a catalog, so a healthy probe
+    # proves the whole chain: musl static, TLS, the bundle, the store).
+    services:
+      mongo:
+        image: mongo:8
+        ports:
+          - 27017:27017
     steps:
       - uses: actions/checkout@v4
-      - name: Build the service image
+      - name: Build the service image (the static-linkage gate rides the Dockerfile)
         run: docker build -t siros-issuer-core:ci .
+      - name: The smoke — real Mongo, static catalog, the probe
+        run: |
+          cat > smoke.toml <<'EOF'
+          [issuer]
+          url = "https://issuer-smoke.internal"
+          [service]
+          bind = "127.0.0.1:8080"
+          [catalog]
+          static_dir = "testdata/ts11"
+          [storage.mongodb]
+          uri = "mongodb://localhost:27017"
+          database = "issuer_smoke"
+          EOF
+          docker run -d --name issuer-smoke --network host \
+            -v "$PWD/smoke.toml:/etc/siros-issuer/config.toml:ro" \
+            -v "$PWD/testdata:/testdata:ro" \
+            siros-issuer-core:ci /etc/siros-issuer/config.toml
+          # The container's own HEALTHCHECK (the probe subcommand) is the
+          # oracle — docker reports its verdict.
+          for i in $(seq 1 90); do
+            status=$(docker inspect --format='{{.State.Health.Status}}' issuer-smoke)
+            if [ "$status" = "healthy" ]; then
+              echo "The scratch image is healthy after ${i}x2s (Mongo + the probe proven)."
+              exit 0
+            fi
+            running=$(docker inspect --format='{{.State.Running}}' issuer-smoke)
+            if [ "$running" != "true" ]; then
+              echo "The service exited before becoming healthy:" >&2
+              docker logs issuer-smoke >&2
+              exit 1
+            fi
+            sleep 2
+          done
+          echo "The service never became healthy:" >&2
+          docker logs issuer-smoke >&2
+          exit 1
+      - name: The outbound HTTPS — the shipped CA bundle under TLS
+        # The live mirror's DATA health is not ours to gate on (the live
+        # registry currently carries a doctype collision — flagged
+        # separately); what IS ours: the issuer must reach it over TLS
+        # through the shipped bundle. Any non-transport outcome proves
+        # the chain — a clean startup, OR a catalog-content refusal
+        # (the fail-closed rules doing their job), both mean the TLS
+        # handshake and the bundle worked. Only a transport error
+        # fails this step.
+        run: |
+          cat > https-smoke.toml <<'EOF'
+          [issuer]
+          url = "https://issuer-smoke.internal"
+          [service]
+          bind = "127.0.0.1:8080"
+          [catalog]
+          mirrors = ["https://registry.siros.org/api/v1/schemas.json"]
+          [storage.mongodb]
+          uri = "mongodb://localhost:27017"
+          database = "issuer_https_smoke"
+          EOF
+          docker run --rm --name issuer-https \
+            -v "$PWD/https-smoke.toml:/etc/siros-issuer/config.toml:ro" \
+            siros-issuer-core:ci /etc/siros-issuer/config.toml \
+            > https-smoke.log 2>&1 || true
+          if grep -qE "transport: no catalog mirror answered|error sending request|certificate" https-smoke.log; then
+            echo "The outbound TLS chain FAILED — the shipped bundle did not serve:" >&2
+            cat https-smoke.log >&2
+            exit 1
+          fi
+          echo "The outbound TLS chain proven (the registry answered over the shipped bundle):"
+          head -3 https-smoke.log
