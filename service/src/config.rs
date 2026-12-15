@@ -451,6 +451,13 @@ pub struct SigningCfg {
     /// rotate the key either way.
     #[serde(default = "default_dev_key_curve")]
     pub dev_key_curve: String,
+    /// The curve of the ephemeral response-encryption key (verifier-core
+    /// #165's pattern): absent = P-256 (the default — the German V-14
+    /// mandate), "P-384" = the P-384-minimum spec move. The response
+    /// JWE's ephemeral key is generated on this curve; unknown curves
+    /// refuse at arm.
+    #[serde(default)]
+    pub response_encryption_curve: Option<String>,
 }
 
 /// The accepted-algs default (issue #78): this build's full vocabulary —
@@ -479,6 +486,7 @@ impl Default for SigningCfg {
             metadata_cert_chain_path: None,
             accepted_algs: default_accepted_algs(),
             dev_key_curve: default_dev_key_curve(),
+            response_encryption_curve: None,
         }
     }
 }
@@ -926,6 +934,16 @@ impl Config {
                 "signing.dev_key_curve {:?} is none of P-256, P-384",
                 self.signing.dev_key_curve
             )));
+        }
+        // The response-encryption curve (verifier-core #165's pattern):
+        // absent (P-256) or "P-384" — the spec-move readiness arm;
+        // anything else refuses at startup, never at issuance time.
+        if let Some(curve) = &self.signing.response_encryption_curve {
+            if curve != "P-384" {
+                return Err(Error::configuration(format!(
+                    "signing.response_encryption_curve {curve:?} is none of absent (P-256), \"P-384\""
+                )));
+            }
         }
         if self.session.default_ttl_seconds == 0
             || self.session.default_ttl_seconds > self.session.max_ttl_seconds

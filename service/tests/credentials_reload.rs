@@ -260,7 +260,9 @@ fn an_unconfigured_credential_surface_carries_the_live_signer_over() {
     );
     let hot = HotSigning::from_set(
         SigningSet {
-            credential: signer.clone(),
+            credential: std::sync::Arc::new(siros_issuer_service::signers::AlgTaggedSigner::new(
+                signer.clone(),
+            )),
             credential_chain: Vec::new(),
             metadata: None,
             request_encryption_jwk: None,

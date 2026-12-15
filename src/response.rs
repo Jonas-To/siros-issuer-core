@@ -23,11 +23,33 @@ pub fn encrypt_response(
     kid: Option<&str>,
     enc: JweEncryption,
 ) -> Result<String> {
+    // The P-256 default is the German V-14 mandate (the German PID
+    // guidelines); the curve-parameterized form is the readiness arm
+    // (verifier-core #165).
+    encrypt_response_with_curve(recipient, plaintext, kid, enc, None)
+}
+
+/// The response-encryption curve (verifier-core #165): `None` keeps
+/// P-256, `Some("P-384")` arms with a P-384 ephemeral — any other curve
+/// refuses at arm, never at encrypt time.
+pub fn encrypt_response_with_curve(
+    recipient: &Jwk,
+    plaintext: &[u8],
+    kid: Option<&str>,
+    enc: JweEncryption,
+    curve: Option<&str>,
+) -> Result<String> {
+    let curve_name = curve.unwrap_or("P-256");
+    if !matches!(curve_name, "P-256" | "P-384") {
+        return Err(Error::configuration(format!(
+            "response encryption curve {curve_name:?} is none of P-256, P-384"
+        )));
+    }
     let mut header = JoseHeader::for_jwe(JweAlgorithm::EcdhEs, enc);
     if let Some(kid) = kid {
         header.kid = Some(kid.to_owned());
     }
-    let ephemeral = jose_rs::jwk::generate_ec("P-256")
+    let ephemeral = jose_rs::jwk::generate_ec(curve_name)
         .map_err(|e| Error::new(code::TRANSPORT, format!("ephemeral key: {e}")))?;
     header.extra.insert(
         "epk".into(),

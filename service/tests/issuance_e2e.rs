@@ -511,6 +511,7 @@ async fn spawn_service_with_config(
         pre_authorized_client_auth,
         refresh_token,
         response_encryption_required: config.issuer.response_encryption_required,
+        response_encryption_curve: config.signing.response_encryption_curve.clone(),
         emit_credential_metadata_on_response: config.issuance.emit_credential_metadata_on_response,
         disclosure_policies: config.issuer.disclosure_policies.clone(),
         scopes: std::collections::HashMap::new(),
@@ -536,7 +537,9 @@ async fn spawn_service_with_config(
         zk_seeds: Default::default(),
         signing: siros_issuer_service::credentials::HotSigning::from_set(
             siros_issuer_service::credentials::SigningSet {
-                credential: signer.clone(),
+                credential: std::sync::Arc::new(
+                    siros_issuer_service::signers::AlgTaggedSigner::new(signer.clone()),
+                ),
                 credential_chain: cert_chain_der.clone(),
                 metadata: metadata_signer,
                 // The harness signs with its own objects; no

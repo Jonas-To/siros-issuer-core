@@ -73,6 +73,7 @@ The connection URI (`mongodb://…`). HTTP-only URIs are refused in production b
 | `metadata_cert_chain_path` | `Option<std::path::PathBuf>` | field default | The metadata key's certificate chain (PEM, leaf first): the signed metadata's x5c. Required with, and only with, a metadata key (`metadata_jwk_path` or `metadata_pkcs11`). |
 | `accepted_algs` | `Vec<String>` | `default_accepted_algs()` | The signature algorithms the proof, DPoP, client-assertion and attestation endpoints ACCEPT from wallets and clients (issue #78): advertised verbatim in the issuer and AS metadata (`proof_signing_alg_values_supported`, `dpop_signing_alg_values_supported`, the client-attestation lists). JOSE names from this build's vocabulary (ES256, ES384). NOT the credential signing algorithm — that is the signing key's own curve, never configured apart from it. Default: both. |
 | `dev_key_curve` | `String` | `default_dev_key_curve()` | The curve of the ephemeral development signing key generated when no `jwk_path` and no `pkcs11` are configured (issue #78): "P-256" (the default) or "P-384" — a development-only knob; restarts rotate the key either way. |
+| `response_encryption_curve` | `Option<String>` | field default | The curve of the ephemeral response-encryption key (verifier-core #165's pattern): absent = P-256 (the default — the German V-14 mandate), "P-384" = the P-384-minimum spec move. The response JWE's ephemeral key is generated on this curve; unknown curves refuse at arm. |
 
 ### `StatusServiceCfg`
 

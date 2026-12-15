@@ -65,6 +65,14 @@ and attestation endpoints verify against and the metadata advertises
 verbatim — and `dev_key_curve` names the ephemeral development key's
 curve (`P-256` the default, `P-384` to exercise the ES384 path).
 
+The response-encryption ephemeral is its own knob (verifier-core
+#165's pattern): `response_encryption_curve` — absent = P-256 (the
+German V-14 mandate, the default), `"P-384"` = the spec-move readiness
+arm. Unknown curves refuse at startup. The Mode B JAR signs through
+the same provider the credentials sign with (the alg-tagged signer:
+an HSM's PKCS#11 credential signer signs the JAR through the same
+token — verifier-core #166's readiness shape).
+
 The signing set is **hot-reloadable**: SIGHUP re-reads the configured
 key material, re-validates it completely, and swaps only a fully valid
 set — a failed reload keeps the previous set live. In-flight issuance

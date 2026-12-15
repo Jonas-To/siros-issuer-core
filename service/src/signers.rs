@@ -10,6 +10,84 @@ use siros_issuer_core::signer::{JwkSigner, Signer};
 use siros_issuer_core::{Error, Result};
 
 use crate::api::MetadataSigner;
+
+/// A `Signer` that carries the key's own algorithm as a
+/// `kryptering::SignatureAlgorithm` — the Mode B adapter's native form
+/// (the #166 readiness match: the JAR backend takes a kryptering
+/// signer natively, so an HSM-backed credential signer signs the JAR
+/// through the SAME token it signs credentials with, never through a
+/// software fallback).
+#[derive(Clone)]
+pub struct AlgTaggedSigner {
+    inner: Arc<dyn Signer>,
+}
+
+impl std::ops::Deref for AlgTaggedSigner {
+    type Target = dyn Signer;
+
+    fn deref(&self) -> &Self::Target {
+        self.inner.as_ref()
+    }
+}
+
+impl AlgTaggedSigner {
+    pub fn new(inner: Arc<dyn Signer>) -> Self {
+        Self { inner }
+    }
+
+    /// The key's own JOSE algorithm — the inherent form (the trait is
+    /// also implemented below; callers through the Arc prefer this).
+    pub fn alg(&self) -> &'static str {
+        self.inner.alg()
+    }
+}
+
+/// The JOSE name → kryptering's algorithm enum (the one mapping, shared
+/// by the tagged signer and the JAR adapter): ES256 → P-256/SHA-256,
+/// ES384 → P-384/SHA-384 (the #78 vocabulary; no other arm exists in
+/// this build).
+pub fn kryptering_algorithm(jose_alg: &str) -> kryptering::SignatureAlgorithm {
+    match jose_alg {
+        "ES384" => kryptering::SignatureAlgorithm::Ecdsa(
+            kryptering::EcCurve::P384,
+            kryptering::HashAlgorithm::Sha384,
+        ),
+        _ => kryptering::SignatureAlgorithm::Ecdsa(
+            kryptering::EcCurve::P256,
+            kryptering::HashAlgorithm::Sha256,
+        ),
+    }
+}
+
+impl kryptering::Signer for AlgTaggedSigner {
+    fn algorithm(&self) -> kryptering::SignatureAlgorithm {
+        kryptering_algorithm(self.inner.alg())
+    }
+
+    fn sign(&self, data: &[u8]) -> kryptering::error::Result<Vec<u8>> {
+        self.inner
+            .sign_raw(data)
+            .map_err(|e| kryptering::error::Error::Crypto(format!("signing: {e}")))
+    }
+}
+
+impl Signer for AlgTaggedSigner {
+    fn alg(&self) -> &'static str {
+        self.inner.alg()
+    }
+
+    fn sign(&self, header: &jose_rs::JoseHeader, payload: &[u8]) -> Result<String> {
+        self.inner.sign(header, payload)
+    }
+
+    fn sign_raw(&self, tbs: &[u8]) -> Result<Vec<u8>> {
+        self.inner.sign_raw(tbs)
+    }
+
+    fn public_jwk(&self) -> Result<jose_rs::jwk::Jwk> {
+        self.inner.public_jwk()
+    }
+}
 use crate::auth;
 use crate::config::SigningCfg;
 use crate::pkcs11::{Pkcs11Cfg, Pkcs11Tokens};
@@ -17,8 +95,10 @@ use crate::pkcs11::{Pkcs11Cfg, Pkcs11Tokens};
 /// The issuer's signers, as configured.
 pub struct Signers {
     /// Signs credentials and status-service client assertions, and the
-    /// issuer metadata when `metadata` is None.
-    pub credential: Arc<dyn Signer>,
+    /// issuer metadata when `metadata` is None — alg-tagged at
+    /// construction (the #166 readiness match: the Mode B JAR adapter
+    /// takes the native kryptering form off this same object).
+    pub credential: Arc<AlgTaggedSigner>,
     /// The credential key's chain (DER, leaf first); empty when
     /// `cert_chain_path` is not set.
     pub credential_chain: Vec<Vec<u8>>,
@@ -55,6 +135,11 @@ pub fn from_config_with_tokens(tokens: &mut Pkcs11Tokens, signing: &SigningCfg) 
             Arc::new(jwk_signer(jwk)?)
         }
     };
+    // The #166 readiness match: the credential signer is alg-tagged
+    // once at construction — the JAR adapter takes the native
+    // kryptering form (an HSM's credential signer signs the JAR through
+    // the same token), every other consumer keeps the issuer's trait.
+    let credential = Arc::new(AlgTaggedSigner::new(credential));
     let credential_chain = match &signing.cert_chain_path {
         Some(path) => chain("signing.cert_chain_path", path, credential.as_ref())?,
         None => Vec::new(),

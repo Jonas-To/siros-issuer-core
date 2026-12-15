@@ -58,15 +58,55 @@ pub struct Pkcs11Cfg {
 /// a token, a private-key handle found by label, and kryptering's
 /// `Pkcs11Signer` doing the C_Sign work. The session and handle are
 /// opened at startup; `sign` only locks and signs.
+/// The provider is Clone (the algorithm-agility audit): it carries the
+/// Arc'd session and the public JWK, NOT the signer handle — the handle
+/// opens per operation from the key's curve, so the mechanism is never
+/// a construction-time pin.
+#[derive(Clone)]
 pub struct Pkcs11SignerProvider {
-    signer: KrypteringSigner,
     public: jose_rs::jwk::Jwk,
+    /// The token's session (Arc'd) and the key's label — the mechanism
+    /// re-selects per operation from the key's curve (a P-384 key signs
+    /// ECDSA-SHA384, and a stale handle is never used silently).
+    session: std::sync::Arc<Pkcs11Session>,
+    key_label: String,
 }
 
 impl Pkcs11SignerProvider {
     /// Connect `[signing.pkcs11]` alone.
     pub fn connect(cfg: &Pkcs11Cfg) -> Result<Self> {
         Pkcs11Tokens::default().signer("signing.pkcs11", cfg)
+    }
+
+    /// The kryptering signer FOR THE KEY'S OWN CURVE (the algorithm-
+    /// agility audit): a P-384 key selects the ECDSA-SHA384 mechanism
+    /// here — the mechanism the token signs with is the one the key
+    /// declares, never a construction-time pin. A fresh handle is
+    /// opened per operation so a swapped key re-reads its curve.
+    fn mechanism_signer(&self) -> Result<KrypteringSigner> {
+        let alg = jose_rs::JwsAlgorithm::from_str(self.alg())
+            .expect("the key's own alg is a known JWS algorithm")
+            .to_crypto()
+            .expect("the key's own alg maps to a crypto algorithm");
+        KrypteringSigner::new(&self.session, &self.key_label, alg)
+            .map_err(|e| Error::new(code::CONFIGURATION, format!("the token key: {e}")))
+    }
+
+    /// The native kryptering handle for the JAR adapter and the
+    /// algorithm audit's oracle: the key's own mechanism, not a generic
+    /// ECDSA. A fresh handle (the mechanism is re-selected from the
+    /// curve) — Pkcs11Signer is not Clone, so this is the per-operation
+    /// form.
+    pub fn inner_kryptering_signer(&self) -> Result<KrypteringSigner> {
+        self.mechanism_signer()
+    }
+
+    /// The token's Arc'd session (the mechanism audit's oracle — a
+    /// second provider against the same token is a second LOGIN, which
+    /// PKCS#11 forbids: the counterweight must ride the provider's own
+    /// session).
+    pub fn token_session(&self) -> std::sync::Arc<Pkcs11Session> {
+        self.session.clone()
     }
 }
 
@@ -82,7 +122,11 @@ struct Token {
     module: PathBuf,
     slot: u64,
     pin: Option<String>,
-    session: Pkcs11Session,
+    /// The token's session is Arc'd (the algorithm-agility audit): the
+    /// provider clones the Arc, and the fresh signer handle opens per
+    /// operation from the key's curve — the session is shared, the
+    /// handle is not.
+    session: std::sync::Arc<Pkcs11Session>,
 }
 
 impl Pkcs11Tokens {
@@ -98,23 +142,36 @@ impl Pkcs11Tokens {
         // its algorithm — a P-384 key (a 97-byte point) signs ES384 via
         // kryptering's ECDSA-SHA384 mechanism; kryptering validates the
         // curve (CKA_EC_PARAMS) against the mechanism at handle time.
-        let public = public_jwk(section, session, &cfg.key_label, &cfg.kid)?;
+        let public = public_jwk(section, session.as_ref(), &cfg.key_label, &cfg.kid)?;
         let alg = public
             .alg
             .as_deref()
             .ok_or_else(|| Error::configuration("the token key's algorithm did not resolve"))?;
+        // The startup check: the mechanism resolves for THIS key's
+        // curve at handle time (a misconfigured module/key fails fast
+        // at boot — never at first issuance). The provider then carries
+        // the session, NOT the handle: the mechanism re-selects per
+        // operation (the algorithm-agility audit).
         let algorithm = jose_rs::JwsAlgorithm::from_str(alg)
             .expect("the key's curve maps to a known JWS algorithm")
             .to_crypto()
             .expect("the key's curve maps to a crypto algorithm");
-        let signer = KrypteringSigner::new(session, &cfg.key_label, algorithm)
+        KrypteringSigner::new(session.as_ref(), &cfg.key_label, algorithm)
             .map_err(|e| Error::configuration(format!("{section} key {:?}: {e}", cfg.key_label)))?;
 
-        Ok(Pkcs11SignerProvider { signer, public })
+        // The algorithm is NOT pinned at construction alone (the
+        // algorithm-agility audit): the provider carries the session +
+        // label so the mechanism re-selects per operation from the
+        // key's curve — the same agility the software signer has.
+        Ok(Pkcs11SignerProvider {
+            public,
+            session,
+            key_label: cfg.key_label.clone(),
+        })
     }
 
     /// The authenticated session on the token `cfg` selects.
-    fn session(&mut self, section: &str, cfg: &Pkcs11Cfg) -> Result<&Pkcs11Session> {
+    fn session(&mut self, section: &str, cfg: &Pkcs11Cfg) -> Result<std::sync::Arc<Pkcs11Session>> {
         if !Path::new(&cfg.module_path).is_file() {
             return Err(Error::configuration(format!(
                 "{section}.module_path {} is not a file",
@@ -154,7 +211,7 @@ impl Pkcs11Tokens {
                     "{section}.pin differs from the PIN already used for the same token (slot {slot})"
                 )));
             }
-            return Ok(&self.0[index].session);
+            return Ok(self.0[index].session.clone());
         }
 
         let session = match cfg.pin.as_deref() {
@@ -166,9 +223,9 @@ impl Pkcs11Tokens {
             module,
             slot,
             pin: cfg.pin.clone(),
-            session,
+            session: std::sync::Arc::new(session),
         });
-        Ok(&self.0.last().expect("just pushed").session)
+        Ok(self.0.last().expect("just pushed").session.clone())
     }
 }
 
@@ -197,8 +254,12 @@ impl Signer for Pkcs11SignerProvider {
         let h = siros_issuer_core::sdjwt_issue::b64u(&header_bytes);
         let p = siros_issuer_core::sdjwt_issue::b64u(payload);
         let signing_input = format!("{h}.{p}");
+        // The algorithm-agility audit: the mechanism is re-selected per
+        // operation from the key's curve (a P-384 key signs ECDSA-SHA384
+        // here), so a stale handle after a key swap is never used
+        // silently — the same agility the software signer has.
         let signature = self
-            .signer
+            .mechanism_signer()?
             .sign(signing_input.as_bytes())
             .map_err(|e| Error::new(code::TRANSPORT, format!("pkcs11 signing: {e}")))?;
         let s = siros_issuer_core::sdjwt_issue::b64u(&signature);
@@ -209,7 +270,7 @@ impl Signer for Pkcs11SignerProvider {
     /// bytes signed raw — the same C_Sign, no JWS envelope.
     fn sign_raw(&self, tbs: &[u8]) -> Result<Vec<u8>> {
         use kryptering::Signer as _;
-        self.signer
+        self.mechanism_signer()?
             .sign(tbs)
             .map_err(|e| Error::new(code::TRANSPORT, format!("pkcs11 raw signing: {e}")))
     }

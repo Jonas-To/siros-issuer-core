@@ -44,6 +44,11 @@ bind = "127.0.0.1:8080"
 # and no [signing.pkcs11] are configured — development only, restarts
 # rotate the key. Default "P-256"; "P-384" exercises the ES384 path.
 # dev_key_curve = "P-256"
+# The curve of the ephemeral response-encryption key (verifier-core
+# #165's pattern): absent = P-256 (the German V-14 mandate, the
+# default), "P-384" = the spec-move readiness arm. Unknown curves
+# refuse at startup.
+# response_encryption_curve = "P-384"
 
 [issuance]
 credential_validity_seconds = 3600

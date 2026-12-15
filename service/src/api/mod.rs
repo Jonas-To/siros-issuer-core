@@ -448,6 +448,10 @@ pub struct AppState {
     /// false opts out. A to_wallet opening is refused in the clear
     /// EITHER way.
     pub response_encryption_required: bool,
+    /// The response-encryption ephemeral curve (verifier-core #165's
+    /// pattern): absent = P-256 (the German V-14 default), "P-384" =
+    /// the spec-move readiness arm.
+    pub response_encryption_curve: Option<String>,
     /// Issue #41: emit the response-level credential_metadata display
     /// members (config `issuance.emit_credential_metadata_on_response`,
     /// default false — the OIDF suite's closed response set stays

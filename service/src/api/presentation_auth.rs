@@ -57,19 +57,27 @@ fn err(error: Error) -> Response {
 }
 
 /// Adapt the service's signer (HSM-capable, design §11.1) to kryptering's
-/// `Signer` for OpenID4VP request signing: the same signature path as
-/// the credential signer, whatever backs it — the algorithm follows the
-/// key (issue #78: a P-384 signing key signs the request object ES384).
+/// `Signer` for OpenID4VP request signing: the credential signer's
+/// native kryptering form (the #166 readiness match) — the JAR signs
+/// through the SAME provider the credentials sign with, including an
+/// HSM's Pkcs11Signer (no software fallback, no second copy of the
+/// signing logic). The algorithm follows the key (issue #78: a P-384
+/// signing key signs the request object ES384).
 struct KrypteringSignerAdapter {
     inner: std::sync::Arc<dyn siros_issuer_core::signer::Signer>,
 }
 
+impl KrypteringSignerAdapter {
+    fn new(inner: &crate::signers::AlgTaggedSigner) -> Self {
+        Self {
+            inner: std::sync::Arc::new(inner.clone()),
+        }
+    }
+}
+
 impl kryptering::Signer for KrypteringSignerAdapter {
     fn algorithm(&self) -> kryptering::SignatureAlgorithm {
-        jose_rs::JwsAlgorithm::from_str(self.inner.alg())
-            .expect("the signer's own alg is a known JWS algorithm")
-            .to_crypto()
-            .expect("the signer's own alg maps to a crypto algorithm")
+        crate::signers::kryptering_algorithm(self.inner.alg())
     }
 
     fn sign(&self, data: &[u8]) -> kryptering::error::Result<Vec<u8>> {
@@ -194,9 +202,7 @@ pub async fn authorization_challenge(
     // One signing generation (issue #61): the request's key and its
     // chain come from the same snapshot.
     let signing = state.signing_snapshot();
-    let signer = KrypteringSignerAdapter {
-        inner: signing.credential.clone(),
-    };
+    let signer = KrypteringSignerAdapter::new(signing.credential.as_ref());
     let (jar, oid4vp_session) = oid4vp::create_request(
         &RequestConfig {
             // The EAAP registrar members: unconfigured (the pre-EAAP

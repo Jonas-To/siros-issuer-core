@@ -19,7 +19,6 @@ use siros_issuer_core::oid4vci::{
     NotificationRequest, TokenResponse, GRANT_PRE_AUTHORIZED_CODE, GRANT_REFRESH_TOKEN,
     NOTIFICATION_ACCEPTED, NOTIFICATION_DELETED, NOTIFICATION_FAILURE,
 };
-use siros_issuer_core::response::encrypt_response;
 
 use siros_issuer_core::session::SessionEvent;
 use siros_issuer_core::Error;
@@ -231,13 +230,14 @@ pub async fn credential_issuer_metadata(
                 .any(|media| media.starts_with("application/jwt"))
         });
     if wants_jwt {
-        let (signer, x5c) = match &signing.metadata {
-            Some((signer, chain)) => (signer.as_ref(), chain.as_slice()),
-            None => (
-                signing.credential.as_ref(),
-                signing.credential_chain.as_slice(),
-            ),
-        };
+        let (signer, x5c): (&dyn siros_issuer_core::signer::Signer, &[Vec<u8>]) =
+            match &signing.metadata {
+                Some((signer, chain)) => (signer.as_ref(), chain.as_slice()),
+                None => (
+                    signing.credential.as_ref() as &dyn siros_issuer_core::signer::Signer,
+                    signing.credential_chain.as_slice(),
+                ),
+            };
         let jws = match siros_issuer_core::oid4vci::signed_metadata_jws(
             &metadata,
             crate::status::now_unix(),
@@ -1494,11 +1494,12 @@ fn credential_response(
         let recipient: jose_rs::jwk::Jwk = serde_json::from_value(encryption.jwk.clone())
             .map_err(|e| err(Error::invalid_input(format!("response jwk: {e}"))))?;
         let kid = encryption.jwk.get("kid").and_then(Value::as_str);
-        let jwe = encrypt_response(
+        let jwe = siros_issuer_core::response::encrypt_response_with_curve(
             &recipient,
             &body,
             kid,
             jose_rs::algorithm::JweEncryption::A128GCM,
+            state.response_encryption_curve.as_deref(),
         )
         .map_err(|e| credential_err(state, &e))?;
         // Vec<(HeaderName, String)>: axum has no IntoResponse for a

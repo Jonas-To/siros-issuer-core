@@ -20,7 +20,6 @@
 
 use std::sync::{Arc, Mutex, RwLock};
 
-use siros_issuer_core::signer::Signer;
 use siros_issuer_core::{Error, Result};
 
 use crate::api::MetadataSigner;
@@ -35,8 +34,12 @@ use crate::signers;
 #[derive(Clone)]
 pub struct SigningSet {
     /// Signs credentials and status-service client assertions, and the
-    /// issuer metadata when `metadata` is None.
-    pub credential: Arc<dyn Signer>,
+    /// issuer metadata when `metadata` is None. Alg-tagged at
+    /// construction (the #166 readiness match): the Mode B JAR adapter
+    /// takes the native kryptering form off this same object, so an
+    /// HSM-backed credential signer signs the JAR through the same
+    /// token.
+    pub credential: Arc<crate::signers::AlgTaggedSigner>,
     /// The credential key's chain (DER, leaf first); empty when
     /// `cert_chain_path` is not set.
     pub credential_chain: Vec<Vec<u8>>,
@@ -170,13 +173,20 @@ fn build_set(
     tokens: &mut Pkcs11Tokens,
     current: &SigningSet,
 ) -> Result<SigningSet> {
+    // The #166 readiness tag rides the fresh provider's boundary: a
+    // reloaded signer is alg-tagged here; a kept-live signer is already
+    // tagged from boot.
     let (credential, credential_chain) = match signers::credential_provider(tokens, cfg)? {
         Some(signer) => {
             let chain = match &cfg.cert_chain_path {
                 Some(path) => signers::chain("signing.cert_chain_path", path, signer.as_ref())?,
                 None => Vec::new(),
             };
-            (signer, chain)
+            (
+                std::sync::Arc::new(crate::signers::AlgTaggedSigner::new(signer))
+                    as std::sync::Arc<crate::signers::AlgTaggedSigner>,
+                chain,
+            )
         }
         None => {
             tracing::info!(
