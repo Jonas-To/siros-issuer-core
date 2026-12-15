@@ -10,7 +10,7 @@ authors = ["SIROS Foundation"]
 
 [package]
 name = "siros-issuer-core"
-version = "0.17.0"
+version = "0.17.1"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -28,10 +28,10 @@ publish = false
 # catalog-curve item + the #127 generic-key carriage + the p521 fix
 # (parse-side alignment; the verifier verifies the ECDSA pair only,
 # and so does this issuer).
-siros-verifier-core = { git = "https://github.com/sirosfoundation/siros-verifier-core", rev = "c2efd34dddcb6dc8e68b8638dcdd0c0d80fae3ce" }
+siros-verifier-core = { git = "https://github.com/sirosfoundation/siros-verifier-core", rev = "d795130" }
 # Same JOSE stack as the verifier (its testutil issuance primitives, ported
 # into src/sdjwt_issue.rs and src/response.rs, use these).
-jose-rs = { version = "0.10", default-features = false }
+jose-rs = { version = "0.14", default-features = false }
 aes-gcm = "0.11"
 getrandom = "0.4"
 base64 = "0.22"

@@ -219,6 +219,10 @@ pub async fn authorization_challenge(
             caller_client_id: None,
             caller_nonce: None,
             transaction_data: Vec::new(),
+            // The verifier's #165 response-encryption knob: the issuer's
+            // own configured curve rides the request (P-256 default,
+            // P-384 the readiness arm).
+            response_encryption_curve: state.response_encryption_curve.clone(),
         },
         &signer,
         // The request object signs with the credential key's own

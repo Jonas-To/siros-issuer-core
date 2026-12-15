@@ -1,6 +1,6 @@
 [package]
 name = "siros-issuer-service"
-version = "0.17.0"
+version = "0.17.1"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -28,8 +28,8 @@ siros-issuer-core = { path = ".." }
 # the rev spelling, never a movable tag (the v0.3.3 tag moved in the
 # wild; a tag spelling re-resolves silently on every fresh update):
 # 56958cb = the #122/#125/#127 line + the p521 RUSTSEC-2026-0662 fix.
-siros-verifier-core = { git = "https://github.com/sirosfoundation/siros-verifier-core", rev = "c2efd34dddcb6dc8e68b8638dcdd0c0d80fae3ce" }
-jose-rs = { version = "0.10", default-features = false }
+siros-verifier-core = { git = "https://github.com/sirosfoundation/siros-verifier-core", rev = "d795130" }
+jose-rs = { version = "0.14", default-features = false }
 aes-gcm = "0.11"
 getrandom = "0.4"
 sha2 = { version = "0.11", default-features = false }
@@ -56,7 +56,7 @@ mongodb = { version = "3.9.1", default-features = false, features = [
     "rustls-tls",
 ], optional = true }
 # rustcrypto software backend + pkcs11 (cryptoki) for the HSM signer provider.
-kryptering = { version = "0.7", default-features = false, features = ["rustcrypto", "pkcs11"] }
+kryptering = { version = "0.8.3", default-features = false, features = ["rustcrypto", "pkcs11"] }
 # Direct cryptoki access (the kryptering re-exports do not cover
 # attribute reads needed for the public-JWK export).
 cryptoki = { version = "0.12", default-features = false }
@@ -97,5 +97,5 @@ tower = { version = "0.5", features = ["util"] }
 # rev as the production dependency above.
 [dev-dependencies.siros-verifier-core]
 git = "https://github.com/sirosfoundation/siros-verifier-core"
-rev = "c2efd34dddcb6dc8e68b8638dcdd0c0d80fae3ce"
+rev = "d795130"
 features = ["testutil"]
