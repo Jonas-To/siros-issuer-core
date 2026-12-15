@@ -29,9 +29,15 @@ pub fn encrypt_response(
     encrypt_response_with_curve(recipient, plaintext, kid, enc, None)
 }
 
-/// The response-encryption curve (verifier-core #165): `None` keeps
-/// P-256, `Some("P-384")` arms with a P-384 ephemeral — any other curve
-/// refuses at arm, never at encrypt time.
+/// The response-encryption curve (verifier-core #165 + issue #87):
+/// `None` keeps P-256 (the German V-14 default), `Some("P-384")` arms
+/// with a P-384 ephemeral — any other curve refuses at arm, never at
+/// encrypt time. **Issue #87's match**: the curve follows the WALLET's
+/// own JWK when it names P-256 or P-384 (the recipient's curve and the
+/// ephemeral's curve must agree for the agreement to work at all); the
+/// explicit knob may override a recipient on a DIFFERENT curve, but a
+/// knob that disagrees with the recipient's own curve refuses — a
+/// silent cross-curve agreement is never minted.
 pub fn encrypt_response_with_curve(
     recipient: &Jwk,
     plaintext: &[u8],
@@ -39,10 +45,19 @@ pub fn encrypt_response_with_curve(
     enc: JweEncryption,
     curve: Option<&str>,
 ) -> Result<String> {
-    let curve_name = curve.unwrap_or("P-256");
-    if !matches!(curve_name, "P-256" | "P-384") {
+    let recipient_curve = recipient.crv.as_deref().unwrap_or("P-256");
+    if !matches!(recipient_curve, "P-256" | "P-384") {
+        return Err(Error::invalid_input(format!(
+            "the response-encryption recipient's curve {recipient_curve:?} is none of P-256, P-384"
+        )));
+    }
+    // Issue #87: the ephemeral follows the WALLET's curve by default
+    // (the knob only overrides a different-curve recipient, never a
+    // same-curve mismatch).
+    let curve_name = curve.unwrap_or(recipient_curve);
+    if curve_name != recipient_curve {
         return Err(Error::configuration(format!(
-            "response encryption curve {curve_name:?} is none of P-256, P-384"
+            "the configured response-encryption curve {curve_name:?} disagrees with the wallet's JWK curve {recipient_curve:?} — the agreement would never verify"
         )));
     }
     let mut header = JoseHeader::for_jwe(JweAlgorithm::EcdhEs, enc);
