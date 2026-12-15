@@ -76,6 +76,13 @@ refresh_seconds = 0
 # [catalog]
 # mirrors = ["https://registry.siros.org/api/v1/schemas.json"]
 # refresh_seconds = 300
+# The supported VCTs this deployment issues — REQUIRED for live mirrors
+# (the operator's directive: a registry is not assumed duplicate-free).
+# Also a security control: an issuer never accidentally issues a
+# credential type it was not configured for. Only these types load,
+# advertise, resolve, and issue; a selected name the mirror does not
+# carry is a startup error.
+# serve = ["urn:eu:europa:ec:eudi:sua:sca:card", "urn:eu:europa:ec:eudi:sua:sca:iban"]
 
 # ── siros-status-service (P1+: allocation & revocation, design §9) ──────
 # The authentication (the operator's directive): the client assertion —

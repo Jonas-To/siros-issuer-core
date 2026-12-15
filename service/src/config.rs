@@ -612,7 +612,16 @@ pub struct CatalogCfg {
     /// for the types actually served. A listed name the mirror does not
     /// carry is a startup error — never a silently empty catalog. The
     /// identifier collisions WITHIN the selected set still refuse.
-    /// Empty (unset): today's behaviour — serve the whole mirror.
+    ///
+    /// **REQUIRED for live-mirror deployments** (the operator's
+    /// directive: a registry is not assumed duplicate-free — the issuer
+    /// MUST be configured with the list of supported VCTs that
+    /// determines what to issue). Also a security control: an issuer
+    /// must never accidentally issue a credential type it was not
+    /// configured for — nothing outside this list is loaded, advertised,
+    /// resolved, or issued. Empty (unset) on a mirror deployment is a
+    /// startup refusal naming this requirement; the fixture mode
+    /// (`static_dir`) does not require it (the fixture IS the list).
     #[serde(default)]
     pub serve: Vec<String>,
     /// Refresh interval for the working catalog. 0 disables refresh.
@@ -836,6 +845,16 @@ impl Config {
         if has_mirrors == has_static {
             return Err(Error::configuration(
                 "catalog must have exactly one of static_dir (dev) or mirrors (live)",
+            ));
+        }
+        // The operator's directive: a registry is not assumed
+        // duplicate-free — the issuer MUST be configured with the list
+        // of supported VCTs that determines what to issue. On a
+        // live-mirror deployment an empty serve list is a startup
+        // refusal (the fixture mode's own list is its static_dir).
+        if has_mirrors && self.catalog.serve.is_empty() {
+            return Err(Error::configuration(
+                "catalog.serve must name the supported VCTs (identifier or schema id) a live-mirror deployment issues — a registry is not assumed duplicate-free, so the deployment's supported-VCT list is required",
             ));
         }
         for mirror in &self.catalog.mirrors {
